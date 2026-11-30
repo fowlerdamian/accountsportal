@@ -11,7 +11,8 @@
 //                    Communication, Storage, Safety, everything else→Other.
 //
 // Figures: invoice lines only (AdditionalCharges like freight excluded).
-//   revenue = line Total (GST-exclusive, net of discount)
+//   revenue = line Total ex-GST, net of discount. Tax-inclusive sales (Shopify
+//             orders) carry GST in line Total, so their line Tax is subtracted.
 //   cost    = Quantity x AverageCost (captured by Cin7 at invoice time)
 //   Credit notes subtract both revenue and cost in the credit note's month.
 //
@@ -27,6 +28,7 @@
 //
 // POST body (all optional): { "backfill": true, "drainMs": 100000,
 //   "requeueCustomers": ["name fragment"] }  ← force a customer's sales through
+// { "inspect": "<saleId>" } → read-only: tax fields + computed rows for one sale.
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
@@ -186,13 +188,30 @@ function monthOf(dateStr: unknown): string | null {
 
 const DOC_SKIP = new Set(["DRAFT", "VOIDED", "NOT AVAILABLE"]);
 
+// Cin7 marks a sale tax-inclusive via TaxCalculation ("Inclusive"/"Exclusive").
+function isTaxInclusive(sale: Json): boolean {
+  const v = sale.TaxCalculation ?? sale.TaxInclusive ?? (sale.Order as Json | undefined)?.TaxCalculation;
+  if (typeof v === "boolean") return v;
+  return /^incl/i.test(String(v ?? ""));
+}
+
+// Line revenue ex-GST. On tax-inclusive sales line Total includes GST: subtract
+// the line's Tax, or fall back to /1.1 (AU standard rate) if Tax is missing.
+function lineNet(line: Json, inclusive: boolean): number {
+  const total = Number(line.Total) || 0;
+  if (!inclusive) return total;
+  const tax = Number(line.Tax);
+  return line.Tax != null && Number.isFinite(tax) ? total - tax : total / 1.1;
+}
+
 function saleToRows(sale: Json, ctype: string, buckets: Map<string, string>): { stat: StatRow[]; product: ProductRow[] } {
   const saleId = String(sale.ID);
   const acc = new Map<string, StatRow>();
   const prod = new Map<string, ProductRow>();
+  const inclusive = isTaxInclusive(sale);
   const add = (month: string, line: Json, sign: 1 | -1) => {
     const qty = sign * (Number(line.Quantity) || 0);
-    const revenue = sign * (Number(line.Total) || 0);
+    const revenue = sign * lineNet(line, inclusive);
     const cost = qty * (Number(line.AverageCost) || 0);
     const pid = String(line.ProductID ?? "");
     const bucket = buckets.get(pid) ?? "Other";
@@ -253,6 +272,26 @@ serve(async (req) => {
     Deno.env.get("SUPABASE_URL")!,
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
   );
+
+  // Read-only check of one sale: raw tax fields next to the rows we would write.
+  if (typeof body.inspect === "string") {
+    try {
+      const sale = await cin7("/sale", { ID: body.inspect });
+      const pick = (o: Json, ks: string[]) => Object.fromEntries(ks.map((k) => [k, o[k]]));
+      const docs = (k: string) => ((sale[k] as Json[]) ?? []).map((d) => ({
+        ...pick(d, ["Status", "InvoiceDate", "CreditNoteDate", "TotalBeforeTax", "Tax", "Total"]),
+        lines: ((d.Lines as Json[]) ?? []).slice(0, 5).map((l) => pick(l, ["SKU", "Quantity", "Price", "Discount", "Tax", "TaxRule", "Total"])),
+      }));
+      return new Response(JSON.stringify({
+        ...pick(sale, ["ID", "Customer", "TaxRule", "TaxCalculation", "TaxInclusive"]),
+        inclusive: isTaxInclusive(sale),
+        invoices: docs("Invoices"), creditNotes: docs("CreditNotes"),
+        rows: saleToRows(sale, "?", new Map()).stat,
+      }), { headers: jsonHeaders });
+    } catch (e) {
+      return new Response(JSON.stringify({ ok: false, error: String(e) }), { status: 500, headers: jsonHeaders });
+    }
+  }
 
   const fail = async (msg: string, extra: Json = {}) => {
     console.error("[stat-breakdown]", msg);
