@@ -117,7 +117,33 @@ function ChartTooltip({ active, payload, label }) {
   )
 }
 
-function LegendRow({ years, hueForYear, single }) {
+// Legend entry that doubles as a show/hide switch for a chart series.
+function SeriesToggle({ label, dash, on, onClick }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={on}
+      title={`${on ? 'Hide' : 'Show'} ${label} on the chart`}
+      style={{
+        display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer',
+        background: on ? 'rgba(224,159,62,0.12)' : 'transparent',
+        border: `1px solid ${on ? C.accent : C.border}`,
+        color: on ? C.accent : C.faint,
+        borderRadius: 6, padding: '3px 9px', fontSize: 10.5,
+        fontFamily: '"JetBrains Mono", monospace', transition: 'all 120ms',
+        textDecoration: on ? 'none' : 'line-through',
+      }}
+    >
+      <svg width="16" height="2" aria-hidden="true" style={{ opacity: on ? 1 : 0.5 }}>
+        <line x1="0" y1="1" x2="16" y2="1" stroke="currentColor" strokeWidth="2" strokeDasharray={dash} />
+      </svg>
+      {label}
+    </button>
+  )
+}
+
+function LegendRow({ years, hueForYear, showTarget, showStretch, onToggleTarget, onToggleStretch }) {
   return (
     <div style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
       {years.map((y) => (
@@ -127,8 +153,10 @@ function LegendRow({ years, hueForYear, single }) {
         </span>
       ))}
       <span style={{ fontSize: 10, color: C.faint, fontFamily: '"JetBrains Mono", monospace' }}>
-        solid actual · dashed target{single ? ' · dotted stretch' : ''}
+        solid actual
       </span>
+      <SeriesToggle label="Target" dash="6 4" on={showTarget} onClick={onToggleTarget} />
+      <SeriesToggle label="Stretch" dash="2 4" on={showStretch} onClick={onToggleStretch} />
     </div>
   )
 }
@@ -395,6 +423,9 @@ export default function RevenueTargets() {
   const thisYear = now.getFullYear()
   const thisMonth = now.getMonth() + 1
   const [selYearsRaw, setSelYears] = useState(null) // null → default to current year
+  // Chart series switches (legend buttons): target on, stretch off by default.
+  const [showTarget, setShowTarget] = useState(true)
+  const [showStretch, setShowStretch] = useState(false)
   // Shared with every finance app — one press syncs all of them (financeSync.js).
 
   const upsert = useMutation({
@@ -704,7 +735,14 @@ export default function RevenueTargets() {
         <Panel
           title={`Monthly Revenue vs Target — ${selYears.join(' · ')}`}
           icon={TargetIcon}
-          right={<LegendRow years={selYears} hueForYear={hueForYear} single={single} />}
+          right={
+            <LegendRow
+              years={selYears} hueForYear={hueForYear}
+              showTarget={showTarget} showStretch={showStretch}
+              onToggleTarget={() => setShowTarget((v) => !v)}
+              onToggleStretch={() => setShowStretch((v) => !v)}
+            />
+          }
         >
           <ResponsiveContainer width="100%" height={isMobile ? 220 : 260}>
             <ComposedChart data={chartData} margin={{ top: 10, right: 10, left: isMobile ? 0 : 8, bottom: 0 }}>
@@ -717,11 +755,15 @@ export default function RevenueTargets() {
                 return [
                   <Line key={`a${y}`} dataKey={`a${y}`} name={`${y} Actual`} stroke={hue} strokeWidth={2}
                     dot={{ r: 2.5, fill: hue, strokeWidth: 0 }} activeDot={{ r: 4 }} isAnimationActive={false} />,
-                  <Line key={`t${y}`} dataKey={`t${y}`} name={`${y} Target`} stroke={hue} strokeWidth={1.5}
-                    strokeDasharray="6 4" strokeOpacity={0.75} dot={false} connectNulls isAnimationActive={false} />,
-                  ...(single ? [
-                    <Line key={`s${y}`} dataKey={`s${y}`} name={`${y} Stretch`} stroke={C.faint} strokeWidth={1.5}
-                      strokeDasharray="2 4" dot={false} connectNulls isAnimationActive={false} />,
+                  ...(showTarget ? [
+                    <Line key={`t${y}`} dataKey={`t${y}`} name={`${y} Target`} stroke={hue} strokeWidth={1.5}
+                      strokeDasharray="6 4" strokeOpacity={0.75} dot={false} connectNulls isAnimationActive={false} />,
+                  ] : []),
+                  // One year: neutral grey. Several: the year's hue, so each
+                  // stretch line can be matched to its year.
+                  ...(showStretch ? [
+                    <Line key={`s${y}`} dataKey={`s${y}`} name={`${y} Stretch`} stroke={single ? C.faint : hue} strokeWidth={1.5}
+                      strokeOpacity={single ? 1 : 0.55} strokeDasharray="2 4" dot={false} connectNulls isAnimationActive={false} />,
                   ] : []),
                 ]
               })}

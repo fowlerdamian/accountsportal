@@ -592,7 +592,7 @@ export default function StatBreakdown() {
           <div>
             <h1 style={{ fontSize: 18, fontWeight: 600, color: C.text, margin: 0 }}>Sales Mix</h1>
             <span style={{ fontSize: 12, color: C.muted, fontFamily: MONO }}>
-              Cin7 invoiced sales · GST-exclusive · cost = Cin7 avg cost at invoice
+              GST Exclusive, Product Sales only - excl Freight.
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
