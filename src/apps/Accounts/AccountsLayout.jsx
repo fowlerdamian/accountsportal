@@ -1,5 +1,5 @@
 import { Outlet, NavLink } from 'react-router-dom'
-import { ChartBarIcon, LayersIcon, MessageCircleIcon, FilledBellIcon, LayoutDashboardIcon, TargetIcon, WalletIcon, RefreshIcon } from '@portal/components/icons'
+import { ChartBarIcon, LayersIcon, MessageCircleIcon, FilledBellIcon, LayoutDashboardIcon, TargetIcon, WalletIcon, RefreshIcon, UserCheckIcon } from '@portal/components/icons'
 import { useIsMobile } from '../../hooks/useIsMobile.js'
 
 const NAV = [
@@ -12,6 +12,7 @@ const NAV = [
   { label: 'Ask Xero',     shortLabel: 'Xero',    route: '/accounts/xero',           icon: MessageCircleIcon,   end: false },
   { label: 'Ask Cin7',     shortLabel: 'Cin7',    route: '/accounts/cin7',           icon: MessageCircleIcon,   end: false },
   { label: 'Alerts',       shortLabel: 'Alerts',  route: '/accounts/chat-functions', icon: FilledBellIcon,      end: false },
+  { label: 'Sam',          shortLabel: 'Sam',     route: '/accounts/sam',            icon: UserCheckIcon,       end: false },
 ]
 
 export default function AccountsLayout() {

@@ -36,6 +36,7 @@ const XeroChat = lazy(() => import('./apps/Xero/index'))
 const Cin7Chat = lazy(() => import('./apps/Cin7/index'))
 const AccountsLayout = lazy(() => import('./apps/Accounts/AccountsLayout'))
 const ChatFunctions = lazy(() => import('./apps/Accounts/ChatFunctions.jsx'))
+const SamApprovals = lazy(() => import('./apps/Accounts/SamApprovals.jsx'))
 const FinanceDashboard = lazy(() => import('./apps/Accounts/finance/FinanceDashboard.jsx'))
 const RevenueTargets = lazy(() => import('./apps/Accounts/finance/RevenueTargets.jsx'))
 const CashFlow = lazy(() => import('./apps/Accounts/finance/CashFlow.jsx'))
@@ -179,6 +180,7 @@ const persistOptions = {
 // registry (config/apps.js) supplies its own top-level title.
 const PATH_TITLES = [
   ['/accounts/xero',         'Xero'],
+  ['/accounts/sam',          'Sam'],
   ['/logistics/invoices',    'Invoices'],
   ['/logistics/settings',    'Settings'],
   ['/logistics/disputes',    'Disputes'],
@@ -330,6 +332,7 @@ export default function App() {
                 <Route path="xero" element={<XeroChat />} />
                 <Route path="cin7" element={<Cin7Chat />} />
                 <Route path="chat-functions" element={<ChatFunctions />} />
+                <Route path="sam" element={<SamApprovals />} />
               </Route>
               <Route path="logistics" element={<Navigate to="/logistics/invoices" replace />} />
               <Route path="logistics/invoices" element={<InvoiceList />} />
