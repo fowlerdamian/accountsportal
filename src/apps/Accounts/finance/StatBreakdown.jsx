@@ -324,7 +324,7 @@ function Breakdown({ title, icon, segments, rowsByMonth, chartMonths, periodMont
     const val = (r) => {
       if (sort.key === 'name') return r.key
       if (sort.key === 'margin') return r.revenue ? r.profit / r.revenue : null
-      if (sort.key === 'share') return r.revenue
+      if (sort.key === 'share') return r[metric]
       return r[sort.key]
     }
     const mul = sort.dir === 'asc' ? 1 : -1
@@ -339,7 +339,18 @@ function Breakdown({ title, icon, segments, rowsByMonth, chartMonths, periodMont
     return [...tableRows.rows].sort(cmp).map((r) => (
       r.children ? { ...r, children: [...r.children].sort(cmp) } : r
     ))
-  }, [tableRows, sort])
+  }, [tableRows, sort, metric])
+
+  // The metric toggle drives the table too: the selected column is emphasised,
+  // the others dimmed, and the share column is "% of <metric>" so it matches
+  // the pie. Hidden segments get no share.
+  const metricLabel = METRICS.find((m) => m.key === metric)?.label ?? 'Revenue'
+  const dim = (key) => (key === metric ? { fontWeight: 600, opacity: 1 } : { opacity: 0.5 })
+  const share = (v, parentKey) => {
+    const t = tableRows.total[metric]
+    return t && !hidden.has(parentKey) ? pct(v / t) : '—'
+  }
+  const thFor = (key) => (key === metric ? { ...th, color: C.accent } : th)
 
   const grid = {
     display: 'grid',
@@ -450,11 +461,11 @@ function Breakdown({ title, icon, segments, rowsByMonth, chartMonths, periodMont
       <div style={{ display: 'flex', flexDirection: 'column' }}>
         <div style={{ ...grid, paddingBottom: 8, borderBottom: `1px solid ${C.border}` }}>
           <SortHeader label={periodLabel ?? '—'} colKey="name" align="left" sort={sort} onSort={toggleSort} style={th} />
-          <SortHeader label="Revenue" colKey="revenue" sort={sort} onSort={toggleSort} style={th} />
-          <SortHeader label="Cost" colKey="cost" sort={sort} onSort={toggleSort} style={th} />
-          <SortHeader label="Profit" colKey="profit" sort={sort} onSort={toggleSort} style={th} />
+          <SortHeader label="Revenue" colKey="revenue" sort={sort} onSort={toggleSort} style={thFor('revenue')} />
+          <SortHeader label="Cost" colKey="cost" sort={sort} onSort={toggleSort} style={thFor('cost')} />
+          <SortHeader label="Profit" colKey="profit" sort={sort} onSort={toggleSort} style={thFor('profit')} />
           {!isMobile && <SortHeader label="Margin" colKey="margin" sort={sort} onSort={toggleSort} style={th} />}
-          {!isMobile && <SortHeader label="% of Rev" colKey="share" sort={sort} onSort={toggleSort} style={th} />}
+          {!isMobile && <SortHeader label={`% of ${metricLabel}`} colKey="share" sort={sort} onSort={toggleSort} style={th} />}
         </div>
         {sortedRows.map((r) => (
           <div key={r.key} style={hidden.has(r.key) ? { opacity: 0.35 } : undefined}>
@@ -463,11 +474,11 @@ function Breakdown({ title, icon, segments, rowsByMonth, chartMonths, periodMont
                 <span style={{ width: 8, height: 8, borderRadius: 2, background: r.hue, flexShrink: 0 }} />
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.key}</span>
               </span>
-              <span style={{ textAlign: 'right', fontFamily: MONO, color: C.text }}>{money(r.revenue)}</span>
-              <span style={{ textAlign: 'right', fontFamily: MONO, color: C.muted }}>{money(r.cost)}</span>
-              <span style={{ textAlign: 'right', fontFamily: MONO, color: r.profit >= 0 ? C.green : C.red }}>{money(r.profit)}</span>
+              <span style={{ textAlign: 'right', fontFamily: MONO, color: C.text, ...dim('revenue') }}>{money(r.revenue)}</span>
+              <span style={{ textAlign: 'right', fontFamily: MONO, color: C.muted, ...dim('cost') }}>{money(r.cost)}</span>
+              <span style={{ textAlign: 'right', fontFamily: MONO, color: r.profit >= 0 ? C.green : C.red, ...dim('profit') }}>{money(r.profit)}</span>
               {!isMobile && <span style={{ textAlign: 'right', fontFamily: MONO, color: C.muted }}>{r.revenue ? pct(r.profit / r.revenue) : '—'}</span>}
-              {!isMobile && <span style={{ textAlign: 'right', fontFamily: MONO, color: C.faint }}>{tableRows.total.revenue && !hidden.has(r.key) ? pct(r.revenue / tableRows.total.revenue) : '—'}</span>}
+              {!isMobile && <span style={{ textAlign: 'right', fontFamily: MONO, color: C.faint }}>{share(r[metric], r.key)}</span>}
             </div>
             {r.children?.map((c, ci) => (
               <div key={c.key} style={{ ...grid, fontSize: 12, padding: '6px 0', color: C.muted, borderBottom: ci === r.children.length - 1 ? `1px solid ${C.borderSoft}` : 'none' }}>
@@ -475,20 +486,20 @@ function Breakdown({ title, icon, segments, rowsByMonth, chartMonths, periodMont
                   <span style={{ width: 6, height: 6, borderRadius: 2, background: c.hue, opacity: 0.55, flexShrink: 0 }} />
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.key}</span>
                 </span>
-                <span style={{ textAlign: 'right', fontFamily: MONO }}>{money(c.revenue)}</span>
-                <span style={{ textAlign: 'right', fontFamily: MONO, color: C.faint }}>{money(c.cost)}</span>
-                <span style={{ textAlign: 'right', fontFamily: MONO, color: c.profit >= 0 ? C.green : C.red, opacity: 0.85 }}>{money(c.profit)}</span>
+                <span style={{ textAlign: 'right', fontFamily: MONO, ...dim('revenue') }}>{money(c.revenue)}</span>
+                <span style={{ textAlign: 'right', fontFamily: MONO, color: C.faint, ...dim('cost') }}>{money(c.cost)}</span>
+                <span style={{ textAlign: 'right', fontFamily: MONO, color: c.profit >= 0 ? C.green : C.red, ...dim('profit') }}>{money(c.profit)}</span>
                 {!isMobile && <span style={{ textAlign: 'right', fontFamily: MONO }}>{c.revenue ? pct(c.profit / c.revenue) : '—'}</span>}
-                {!isMobile && <span style={{ textAlign: 'right', fontFamily: MONO, color: C.faint }}>{tableRows.total.revenue && !hidden.has(r.key) ? pct(c.revenue / tableRows.total.revenue) : '—'}</span>}
+                {!isMobile && <span style={{ textAlign: 'right', fontFamily: MONO, color: C.faint }}>{share(c[metric], r.key)}</span>}
               </div>
             ))}
           </div>
         ))}
         <div style={{ ...grid, fontSize: 12.5, padding: '9px 0 2px', fontWeight: 600 }}>
           <span style={{ color: C.text }}>Total</span>
-          <span style={{ textAlign: 'right', fontFamily: MONO, color: C.text }}>{money(tableRows.total.revenue)}</span>
-          <span style={{ textAlign: 'right', fontFamily: MONO, color: C.muted }}>{money(tableRows.total.cost)}</span>
-          <span style={{ textAlign: 'right', fontFamily: MONO, color: tableRows.total.profit >= 0 ? C.green : C.red }}>{money(tableRows.total.profit)}</span>
+          <span style={{ textAlign: 'right', fontFamily: MONO, color: C.text, ...dim('revenue') }}>{money(tableRows.total.revenue)}</span>
+          <span style={{ textAlign: 'right', fontFamily: MONO, color: C.muted, ...dim('cost') }}>{money(tableRows.total.cost)}</span>
+          <span style={{ textAlign: 'right', fontFamily: MONO, color: tableRows.total.profit >= 0 ? C.green : C.red, ...dim('profit') }}>{money(tableRows.total.profit)}</span>
           {!isMobile && <span style={{ textAlign: 'right', fontFamily: MONO, color: C.muted }}>{tableRows.total.revenue ? pct(tableRows.total.profit / tableRows.total.revenue) : '—'}</span>}
           {!isMobile && <span />}
         </div>
@@ -596,7 +607,7 @@ export default function StatBreakdown() {
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            {/* Metric toggle drives both charts; tables always show all three. */}
+            {/* Metric toggle drives both charts and the tables' emphasis + share column. */}
             <div style={{ display: 'flex', background: C.panel, border: `1px solid ${C.border}`, borderRadius: 7, padding: 2 }}>
               {METRICS.map((m) => (
                 <button key={m.key} onClick={() => setMetric(m.key)}
