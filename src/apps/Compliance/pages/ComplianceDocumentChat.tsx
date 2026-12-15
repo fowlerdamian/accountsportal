@@ -340,12 +340,15 @@ export default function ComplianceDocumentChat() {
     try {
       const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
       const supabaseKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+      // generate-document is staff-only (requireStaff): send the user's JWT, not the public key.
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) throw new Error('Your session has expired — sign in again.');
 
       const response = await fetch(`${supabaseUrl}/functions/v1/generate-document`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${supabaseKey}`,
+          'Authorization': `Bearer ${session.access_token}`,
           'apikey': supabaseKey,
         },
         body: JSON.stringify({

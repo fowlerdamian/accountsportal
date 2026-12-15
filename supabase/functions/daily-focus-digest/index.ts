@@ -15,6 +15,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { resolveModel } from "../_shared/model.ts";
+import { requireStaff } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -163,8 +164,12 @@ serve(async (req) => {
 
   // Service-role only: this endpoint posts to staff Google Chat spaces and
   // spends AI tokens — it must not be invocable with the public anon key.
-  const bearer = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
-  if (!SERVICE_KEY || bearer !== SERVICE_KEY) {
+  // requireStaff (not a string compare against SUPABASE_SERVICE_ROLE_KEY): pg_cron
+  // sends the legacy service-role JWT while the runtime may inject the newer
+  // sb_secret_* key, so equality 403'd every scheduled run. A service caller has
+  // no userId; a signed-in user (even staff) is refused.
+  const auth = await requireStaff(req, corsHeaders);
+  if (!auth.ok || auth.userId) {
     return new Response(JSON.stringify({ ok: false, error: "Forbidden" }), {
       status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
     });

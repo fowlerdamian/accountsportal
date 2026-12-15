@@ -368,9 +368,9 @@ export default function PurchaseOrders() {
     setSyncing(true)
     setSyncMsg(null)
     try {
-      const { data, error } = await supabase.functions.invoke('sync-cin7-pos', {
-        headers: { Authorization: `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}` },
-      })
+      // No Authorization override: the function is staff-only (requireStaff), so it
+      // needs the signed-in user's JWT, which supabase-js sends by default.
+      const { data, error } = await supabase.functions.invoke('sync-cin7-pos')
       if (error) {
         let detail = error.message ?? 'Unknown error'
         try { const body = await error.context?.json?.(); detail = JSON.stringify(body) } catch {}

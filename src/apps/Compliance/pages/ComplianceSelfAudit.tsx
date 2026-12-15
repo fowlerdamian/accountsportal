@@ -7,6 +7,7 @@ import { ArrowLeft, CheckCircle2, XCircle, AlertTriangle, Loader2, Wrench } from
 import { ShieldCheck, CheckedIcon, TriangleAlertIcon } from '@portal/components/icons';
 import { Button } from '@/components/ui/button';
 import { auditSupabase } from '../client';
+import { supabase as portalSupabase } from '@portal/lib/supabase';
 import { renderMarkdownToImage } from '../lib/render-preview';
 import { toast } from 'sonner';
 
@@ -57,6 +58,9 @@ export default function ComplianceSelfAudit() {
 
       const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
       const supabaseKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+      // iso-audit is staff-only (requireStaff): send the user's JWT, not the public key.
+      const { data: { session } } = await portalSupabase.auth.getSession();
+      if (!session) throw new Error('Your session has expired — sign in again.');
 
       let imagesCaptured = 0;
       for (let b = 0; b < batches.length; b++) {
@@ -79,7 +83,7 @@ export default function ComplianceSelfAudit() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${supabaseKey}`,
+            'Authorization': `Bearer ${session.access_token}`,
             'apikey': supabaseKey,
           },
           body: JSON.stringify({ allDocTitles, documents: documentsPayload }),
@@ -117,11 +121,14 @@ export default function ComplianceSelfAudit() {
 
       const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
       const supabaseKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+      // apply-audit-fix is staff-only (requireStaff): send the user's JWT, not the public key.
+      const { data: { session } } = await portalSupabase.auth.getSession();
+      if (!session) throw new Error('Your session has expired — sign in again.');
       const fixRes = await fetch(`${supabaseUrl}/functions/v1/apply-audit-fix`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${supabaseKey}`,
+          'Authorization': `Bearer ${session.access_token}`,
           'apikey': supabaseKey,
         },
         body: JSON.stringify({

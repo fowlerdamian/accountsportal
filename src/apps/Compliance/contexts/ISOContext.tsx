@@ -360,7 +360,7 @@ export function ISOProvider({ children }: { children: ReactNode }) {
           ? portalSupabase.from('brands').select('name, domain, logo_url, support_phone, support_email').ilike('domain', `%${domain}%`).limit(1)
           : Promise.resolve({ data: null as any }),
         userId
-          ? portalSupabase.from('profiles').select('full_name').eq('user_id', userId).maybeSingle()
+          ? portalSupabase.from('profiles').select('full_name').eq('id', userId).maybeSingle()
           : Promise.resolve({ data: null as any }),
       ]);
       if (cancelled) return;

@@ -111,6 +111,9 @@ def fetch_step(job: dict) -> bytes:
     """STEP bytes: uploaded to the Drawings tab, or the project file the job came from."""
     if job.get("step_path"):
         return http("GET", f"/storage/v1/object/{BUCKET}/{object_path(job['step_path'])}", timeout=300)
+    # source_file_id is ON DELETE SET NULL: a job outlives its project file.
+    if not job.get("source_file_id"):
+        raise ValueError("project file no longer exists — re-upload the STEP to redraw")
     rows = json.loads(http("GET", f"/rest/v1/files?id=eq.{job['source_file_id']}&select=source,file_url,drive_file_id"))
     if not rows:
         raise ValueError("project file no longer exists")
