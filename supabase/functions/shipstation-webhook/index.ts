@@ -101,14 +101,42 @@ function normaliseCarrier(code: string | null | undefined, name?: string | null)
   return code ?? name ?? null;
 }
 
-async function notifyChat(text: string) {
+async function notifyChat(text: string, extra: Record<string, unknown> = {}) {
   try {
     await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/notify-google-chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: Deno.env.get("SUPABASE_ANON_KEY") ?? "", Authorization: `Bearer ${Deno.env.get("SUPABASE_ANON_KEY") ?? ""}` },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, ...extra }),
     });
   } catch (e) { console.error("notify-google-chat failed:", e); }
+}
+
+/** An auto label unclaimed for this long means the print station is not running. */
+const STALE_LABEL_MS = 5 * 60_000;
+
+/**
+ * Tell Chat when auto-queued labels sit unclaimed: the station only auto-prints
+ * jobs under 15 minutes old, so a closed / asleep station window silently
+ * strands them (2026-12-15: four labels lost this way). Each job alerts once
+ * (stale_alerted_at); jobs that go stale in the same poll share one message.
+ */
+async function alertStaleLabels(db: SupabaseClient) {
+  const now = Date.now();
+  const { data: stale } = await db.from("label_print_jobs")
+    .update({ stale_alerted_at: new Date(now).toISOString() })
+    .eq("status", "queued").neq("source", "manual").is("stale_alerted_at", null)
+    .lt("created_at", new Date(now - STALE_LABEL_MS).toISOString())
+    .gt("created_at", new Date(now - 2 * 3600_000).toISOString())
+    .select("order_number, sku, kind");
+  if (!stale?.length) return 0;
+  const lines = stale.slice(0, 10).map((j: any) => `• ${j.order_number ?? "—"} — ${j.sku ?? ""} (${j.kind === "barcode" ? "product" : "guide"} label)`);
+  if (stale.length > 10) lines.push(`• …and ${stale.length - 10} more`);
+  await notifyChat(
+    `🏷️ *Label station is not printing*\n${stale.length} auto label${stale.length === 1 ? " has" : "s have"} waited over 5 minutes:\n${lines.join("\n")}\n`
+    + `Open the Label Station window on the DYMO PC (app.automotivegroup.com.au/labels/station). Labels older than 15 minutes need their *Print* button clicked there.`,
+    { source: "label-station-stale", policy: "skip" },
+  );
+  return stale.length;
 }
 
 type Shipment = {
@@ -577,8 +605,12 @@ Deno.serve(async (req) => {
         const rows = (data.SaleList ?? []).map((s: any) => [s.OrderNumber, s.InvoiceNumber, s.Status, s.CombinedPickingStatus, s.CombinedPackingStatus, s.CombinedShippingStatus, s.Updated].join("|"));
         return json({ ok: true, total: data.Total, rows });
       }
-      case "poll-orders":
-        return json({ ok: true, ...(await pollPackedOrders(db, body.seed === true)) });
+      case "poll-orders": {
+        const polled = await pollPackedOrders(db, body.seed === true);
+        // Never let the alert break the poll itself.
+        const stale = await alertStaleLabels(db).catch((e) => { console.error("stale label alert failed:", e); return 0; });
+        return json({ ok: true, ...polled, ...(stale ? { stale_alerted: stale } : {}) });
+      }
       case "cin7-webhooks": {
         // List Cin7's webhooks; { register: true } adds Sale/PickAuthorised → this function, { remove: "<ID>" } deletes one.
         const target = `${Deno.env.get("SUPABASE_URL")}/functions/v1/shipstation-webhook?source=cin7`;
