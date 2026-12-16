@@ -92,13 +92,17 @@ async function generateFocus(profile: Profile, data: FocusData): Promise<string>
   const casesJson = data.cases.map((c) => ({ case: c.title, status: c.status, priority: c.priority }));
   const actionsJson = data.actions.map((a) => ({ action: a.description, status: a.status, priority: a.priority, due: a.due_date }));
 
-  if (!ANTHROPIC_KEY) {
+  // Plain list, used whenever Claude can't be reached or returns no text — the
+  // digest must never go out as a bare heading.
+  const plainList = (): string => {
     const lines: string[] = [];
     data.tasks.slice(0, 4).forEach((t) => lines.push(`- ${t.ai_summary || t.title}${t.due_date ? ` _(due ${t.due_date})_` : ""}`));
     data.cases.slice(0, 3).forEach((c) => lines.push(`- *Case:* ${c.title}`));
     data.actions.slice(0, 3).forEach((a) => lines.push(`- *Action:* ${a.description}`));
     return `*Today's Focus — ${name}*\n\n${lines.join("\n")}`;
-  }
+  };
+
+  if (!ANTHROPIC_KEY) return plainList();
 
   const prompt =
     `You are a sharp personal assistant writing a brief Google Chat focus update for ${name} to ${greeting}. ` +
@@ -114,6 +118,7 @@ async function generateFocus(profile: Profile, data: FocusData): Promise<string>
     `Use Google Chat formatting ONLY: *bold*, _italic_, and "- " bullets. No markdown headings (#), no tables, no code blocks. ` +
     `Keep it under 1400 characters. Output only the message text.`;
 
+  const model = await resolveModel(ANTHROPIC_KEY, "haiku");
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: {
@@ -122,18 +127,27 @@ async function generateFocus(profile: Profile, data: FocusData): Promise<string>
       "content-type": "application/json",
     },
     body: JSON.stringify({
-      model: await resolveModel(ANTHROPIC_KEY, "haiku"),
-      max_tokens: 600,
+      model,
+      // Room for a model that thinks before it answers: at 600 the whole budget
+      // could go on thinking, leaving no text block at all.
+      max_tokens: 2000,
       messages: [{ role: "user", content: prompt }],
     }),
   });
 
   if (!res.ok) {
-    const lines = data.tasks.slice(0, 5).map((t) => `- ${t.ai_summary || t.title}`);
-    return `*Today's Focus — ${name}*\n\n${lines.join("\n")}`;
+    console.error(`daily-focus-digest: Claude ${res.status} (${model}):`, (await res.text().catch(() => "")).slice(0, 300));
+    return plainList();
   }
   const resp = await res.json();
-  return (resp.content?.[0]?.text?.trim() as string) || `*Today's Focus — ${name}*`;
+  // The answer is not always the first block (a thinking block can precede it).
+  const blocks: { type: string; text?: string }[] = Array.isArray(resp.content) ? resp.content : [];
+  const text = blocks.filter((b) => b.type === "text").map((b) => b.text ?? "").join("").trim();
+  if (!text) {
+    console.error(`daily-focus-digest: no text from ${model}; stop_reason=${resp.stop_reason}; blocks=${blocks.map((b) => b.type).join(",") || "none"}`);
+    return plainList();
+  }
+  return text;
 }
 
 // Route through the notify-google-chat gate (business-hours queueing) with the
