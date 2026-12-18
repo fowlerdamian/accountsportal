@@ -7,6 +7,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import { cin7Fetch } from "../_shared/cin7-client.ts";
 import { buildSystemPrompt } from "./systemPrompt.ts";
 import { resolveModel } from "../_shared/model.ts";
+import { buildDataGuide, getSchemaCatalog, QUERY_PORTAL_DB_TOOL, runPortalQuery, type AiUser } from "../_shared/ai-data.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -27,6 +28,8 @@ const str = (description: string) => ({ type: "string", description });
 const num = (description: string) => ({ type: "number", description });
 
 const tools = [
+  // Portal database: Cin7 history mirrored locally plus every other app's data.
+  QUERY_PORTAL_DB_TOOL,
   {
     name: "cin7_product_search",
     description: "Search the product catalogue by SKU and/or name. Returns matching products with pricing and identifiers.",
@@ -198,10 +201,12 @@ const WRITE_TOOLS = new Set(["cin7_create_customer", "cin7_update_customer", "ci
 
 // ─── Tool execution ──────────────────────────────────────────────────────────
 
-async function executeTool(name: string, input: Record<string, unknown>): Promise<unknown> {
+async function executeTool(name: string, input: Record<string, unknown>, sc: SC, user: AiUser): Promise<unknown> {
   const a = input as any;
   try {
     switch (name) {
+      case "query_portal_db":
+        return await runPortalQuery(sc, user, input);
       case "cin7_product_search":
         return await call("/product", { query: { Name: a.name, SKU: a.sku, Limit: a.limit ?? 20, Page: a.page ?? 1 } });
       case "cin7_stock_availability":
@@ -241,6 +246,7 @@ async function executeTool(name: string, input: Record<string, unknown>): Promis
 
 // ─── Agent loop (mirrors xero-chat) ──────────────────────────────────────────
 
+type SC = ReturnType<typeof createClient>;
 type ContentBlock = { type: string; [key: string]: unknown };
 type Message = { role: string; content: string | ContentBlock[] };
 
@@ -303,8 +309,14 @@ async function runAgentLoop(
   messages: Message[],
   apiKey: string,
   today: string,
+  sc: SC,
+  user: AiUser,
 ): Promise<{ text: string; history: Message[] }> {
-  const systemPrompt = buildSystemPrompt(today);
+  // Block 1 (portal-wide schema + rules) is shared with the other assistants and prompt-cached.
+  const systemPrompt = [
+    { type: "text", text: buildDataGuide(await getSchemaCatalog(sc)), cache_control: { type: "ephemeral" } },
+    { type: "text", text: buildSystemPrompt(today) },
+  ];
   const loopMessages = trimHistory([...messages]);
   const MAX_ITERATIONS = 25;
 
@@ -349,7 +361,7 @@ async function runAgentLoop(
     const toolResults = await Promise.all(
       toolUseBlocks.map(async (block: any) => {
         const isWrite = WRITE_TOOLS.has(block.name);
-        const resultData = await executeTool(block.name, block.input);
+        const resultData = await executeTool(block.name, block.input, sc, user);
         return {
           type: "tool_result",
           tool_use_id: block.id,
@@ -414,7 +426,11 @@ Deno.serve(async (req) => {
     const today = new Date().toISOString().split("T")[0];
     const messages: Message[] = [...sanitizeHistory(conversationHistory), { role: "user", content: message }];
 
-    const { text, history } = await runAgentLoop(messages, apiKey, today);
+    const serviceClient = createClient(
+      Deno.env.get("SUPABASE_URL") ?? "",
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
+    );
+    const { text, history } = await runAgentLoop(messages, apiKey, today, serviceClient, { id: user.id, email: user.email });
 
     return new Response(JSON.stringify({ text, history }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },

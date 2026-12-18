@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { resolveModel } from "../_shared/model.ts";
+import { buildDataGuide, getSchemaCatalog, QUERY_PORTAL_DB_TOOL, runPortalQuery, type AiUser } from "../_shared/ai-data.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -12,6 +13,8 @@ const corsHeaders = {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const tools = [
+  // Free-form read across the whole portal database, under the caller's own permissions.
+  QUERY_PORTAL_DB_TOOL,
   {
     name: "query_data",
     description:
@@ -170,9 +173,13 @@ async function executeTool(
   authorId: string,
   authorName: string,
   today: string,
+  user: AiUser,
 ): Promise<Record<string, unknown>> {
   try {
     switch (name) {
+      case "query_portal_db":
+        return await runPortalQuery(serviceClient, user, input);
+
       case "query_data": {
         const { entity, filters = {}, overdue_only, search, limit = 20 } = input as any;
         const f = filters as Record<string, string>;
@@ -370,17 +377,18 @@ interface ToolResult {
 
 async function runAgentLoop(params: {
   messages:      { role: string; content: unknown }[];
-  systemPrompt:  string;
+  systemPrompt:  unknown;
+  user:          AiUser;
   apiKey:        string;
   serviceClient: ReturnType<typeof createClient>;
   authorId:      string;
   authorName:    string;
   today:         string;
 }): Promise<{ text: string; toolResults: ToolResult[] }> {
-  const { messages, systemPrompt, apiKey, serviceClient, authorId, authorName, today } = params;
+  const { messages, systemPrompt, apiKey, serviceClient, authorId, authorName, today, user } = params;
   const allToolResults: ToolResult[] = [];
   const loopMessages = [...messages];
-  const MAX_ITERATIONS = 6;
+  const MAX_ITERATIONS = 12;
 
   for (let i = 0; i < MAX_ITERATIONS; i++) {
     const response = await fetch("https://api.anthropic.com/v1/messages", {
@@ -392,7 +400,7 @@ async function runAgentLoop(params: {
       },
       body: JSON.stringify({
         model:      await resolveModel(apiKey),
-        max_tokens: 2048,
+        max_tokens: 4096,
         system:     systemPrompt,
         tools,
         messages:   loopMessages,
@@ -432,10 +440,11 @@ async function runAgentLoop(params: {
         authorId,
         authorName,
         today,
+        user,
       );
 
       // Only record non-query tools as visible action cards
-      if (block.name !== "query_data") {
+      if (block.name !== "query_data" && block.name !== "query_portal_db") {
         allToolResults.push({
           tool:   block.name,
           input:  block.input,
@@ -541,6 +550,7 @@ Guidelines:
 - Format costs as "$440" (no decimals unless cents matter).
 - Keep prose responses to 2–4 sentences. Use bullet points only for listing 3+ items.
 - If you need a contractor or project ID to act, use query_data first to find it.
+- For anything query_data can't answer — totals, trends, comparisons, hours or cost by contractor or month, project stages, files, drawings, or data from other portal apps — write SQL with query_portal_db (see "Portal database" above). Hub tables: projects, project_stages, tasks, contractors, time_entries, time_entries_with_cost, project_budget_summary, activity_log, files, step_drawing_jobs.
 - The AI never performs destructive operations.`;
 
   if (initialContext) {
@@ -653,7 +663,11 @@ serve(async (req) => {
       { role: "user", content: message },
     ];
 
-    const systemPrompt = buildSystemPrompt(today, initial_context);
+    // Block 1 (portal-wide schema + rules) is shared with the other assistants and prompt-cached.
+    const systemPrompt = [
+      { type: "text", text: buildDataGuide(await getSchemaCatalog(serviceClient)), cache_control: { type: "ephemeral" } },
+      { type: "text", text: buildSystemPrompt(today, initial_context) },
+    ];
 
     const { text, toolResults } = await runAgentLoop({
       messages,
@@ -663,6 +677,7 @@ serve(async (req) => {
       authorId:   user.id,
       authorName,
       today,
+      user:       { id: user.id, email: user.email },
     });
 
     // Store assistant response with tool_results in metadata

@@ -1,6 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { buildSystemPrompt } from "./systemPrompt.ts";
 import { resolveModel } from "../_shared/model.ts";
+import { buildDataGuide, getSchemaCatalog, QUERY_PORTAL_DB_TOOL, runPortalQuery, type AiUser } from "../_shared/ai-data.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -104,14 +105,15 @@ const tools = [
   // ── DB read ──────────────────────────────────────────────────────────────────
   {
     name: "query_xero_db",
-    description: "Run a SELECT query against the local Xero data warehouse. Use this for all read operations — it's fast, has no rate limits, and covers invoices, line items, contacts, accounts, payments, bank transactions, journals, credit notes. Always prefer this over live Xero API calls for reads.",
+    description: "Run a SELECT query against the portal database. Use this for all read operations — it's fast and has no rate limits. It covers the full Xero mirror (invoices, line items, contacts, accounts, payments, bank transactions, journals, credit notes) AND every other portal table (finance snapshots, cash flow, Cin7 sales and stock, customers, cases, freight, purchase orders, opportunities), so you can join Xero data to the rest of the business. Runs with the asking user's own permissions.",
     input_schema: {
       type: "object",
       properties: {
         sql: {
           type: "string",
-          description: "A SELECT query against the xero_* tables or views. Never mutate data.",
+          description: "A single SELECT (or WITH … SELECT) statement. Never mutate data.",
         },
+        max_rows: { type: "number", description: "Row cap, default 500, max 2000." },
       },
       required: ["sql"],
     },
@@ -284,21 +286,16 @@ const tools = [
 
 const WRITE_TOOLS = new Set(["create_invoice", "void_invoice", "approve_invoice", "create_manual_journal", "update_invoice_lines", "bulk_update_invoice_lines"]);
 
-async function executeTool(name: string, input: Record<string, unknown>, sc: SC, userToken: string): Promise<unknown> {
+async function executeTool(name: string, input: Record<string, unknown>, sc: SC, userToken: string, user: AiUser): Promise<unknown> {
   try {
     switch (name) {
 
       // ── DB read ──────────────────────────────────────────────────────────────
       case "query_xero_db": {
-        const sql = String(input.sql ?? "").trim();
-        // Safety: only allow SELECT
-        const firstWord = sql.replace(/\/\*[\s\S]*?\*\//g, "").trim().split(/\s+/)[0].toUpperCase();
-        if (!["SELECT", "WITH"].includes(firstWord)) {
-          return { error: "Only SELECT queries are permitted." };
-        }
-        const { data, error } = await sc.rpc("execute_xero_query", { query_sql: sql });
-        if (error) return { error: error.message };
-        return { rows: data, count: Array.isArray(data) ? data.length : null };
+        // Runs as the low-privilege ai_reader role under the caller's own RLS
+        // (the old execute_xero_query ran as postgres and could read any table).
+        const r = await runPortalQuery(sc, user, { sql: input.sql, max_rows: input.max_rows ?? 500 }, 150_000);
+        return r.error ? r : { ...r, count: r.row_count };
       }
 
       // ── On-demand sync ───────────────────────────────────────────────────────
@@ -573,8 +570,13 @@ async function runAgentLoop(
   today: string,
   sc: SC,
   userToken: string,
+  user: AiUser,
 ): Promise<{ text: string; history: Message[] }> {
-  const systemPrompt = buildSystemPrompt(today);
+  // Block 1 (portal-wide schema + rules) is shared with the other assistants and prompt-cached.
+  const systemPrompt = [
+    { type: "text", text: buildDataGuide(await getSchemaCatalog(sc)), cache_control: { type: "ephemeral" } },
+    { type: "text", text: buildSystemPrompt(today) },
+  ];
   const loopMessages = trimHistory([...messages]);
   const MAX_ITERATIONS = 25;
 
@@ -619,7 +621,7 @@ async function runAgentLoop(
     const toolResults = await Promise.all(
       toolUseBlocks.map(async (block: any) => {
         const isWrite = WRITE_TOOLS.has(block.name);
-        const resultData = await executeTool(block.name, block.input, sc, userToken);
+        const resultData = await executeTool(block.name, block.input, sc, userToken, user);
         return {
           type: "tool_result",
           tool_use_id: block.id,
@@ -710,7 +712,7 @@ Deno.serve(async (req) => {
     const today = new Date().toISOString().split("T")[0];
     const messages: Message[] = [...sanitizeHistory(conversationHistory), { role: "user", content: message }];
 
-    const { text, history } = await runAgentLoop(messages, apiKey, today, serviceClient, authHeader);
+    const { text, history } = await runAgentLoop(messages, apiKey, today, serviceClient, authHeader, { id: user.id, email: user.email });
 
     return new Response(JSON.stringify({ text, history }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
