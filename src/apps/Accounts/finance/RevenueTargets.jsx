@@ -30,6 +30,13 @@ const yy = (year) => String(year).slice(2) // 'MMM YY' house style
 const COMMITTED_REVENUE = {}
 const EMPTY_COMMITTED = {}
 
+// Owner-set targets by year -> calendar month -> $. An OPEN month listed here
+// is pinned to this figure instead of the catch-up value (which would otherwise
+// be auto-persisted over it on every visit). Stretch is left to the model.
+// Dec 2026 = $135k (2026-12-21): the $279,481 balance of its catch-up target
+// was spread evenly over the stored Jul-Nov 2026 rows.
+const TARGET_OVERRIDES = { 2026: { 12: 135_000 } }
+
 // Fixed year→hue assignment (stable by position in the full years list, so
 // toggling selections never repaints a year). Brighter portal steps only —
 // the dark --cat tokens fail 3:1 on the panel surface.
@@ -455,6 +462,10 @@ export default function RevenueTargets() {
     try {
       const model = computeSeasonalityTargets(actuals, { baseTotal: BASE_TOTAL, stretchTotal: STRETCH_TOTAL, now, committed })
       const rolling = applyRollingReallocation(model, actuals, { year: thisYear, baseTotal: BASE_TOTAL, stretchTotal: STRETCH_TOTAL, now, committed })
+      for (const m of rolling.months) {
+        const pinned = TARGET_OVERRIDES[thisYear]?.[m.month]
+        if (pinned != null && !m.completed) m.base = pinned
+      }
       for (const w of [...model.warnings, ...rolling.warnings]) console.warn('[seasonality]', w)
       for (const l of [...model.logs, ...rolling.logs]) console.info('[seasonality]', l)
       return { model, rolling }
