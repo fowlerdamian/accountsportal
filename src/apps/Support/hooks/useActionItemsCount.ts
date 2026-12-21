@@ -13,9 +13,11 @@ export function useActionItemsCount() {
       if (!teamMember) return 0;
       const { count, error } = await supabase
         .from('action_items')
-        .select('*', { count: 'exact', head: true })
+        // Open items on closed cases are dead work — don't badge them.
+        .select('id, cases!inner(status)', { count: 'exact', head: true })
         .eq('assigned_to_email', teamMember.email)
-        .neq('status', 'done');
+        .neq('status', 'done')
+        .neq('cases.status', 'closed');
       if (error) throw error;
       return count || 0;
     },
@@ -38,9 +40,10 @@ export function useActionItemsCount() {
           // Refetch count on any change
           supabase
             .from('action_items')
-            .select('*', { count: 'exact', head: true })
+            .select('id, cases!inner(status)', { count: 'exact', head: true })
             .eq('assigned_to_email', teamMember.email)
             .neq('status', 'done')
+            .neq('cases.status', 'closed')
             .then(({ count: c }) => { if (c !== null) setCount(c); });
         }
       )

@@ -112,8 +112,9 @@ async function generateFocus(profile: Profile, data: FocusData): Promise<string>
     `ACTION ITEMS assigned to them:\n${JSON.stringify(actionsJson, null, 2)}\n\n` +
     `Write a short, scannable update across ALL of the above:\n` +
     `- Start with "*Today's Focus — ${name}*" and a one-line greeting.\n` +
-    `- Give a single prioritised shortlist of the 3-6 most important things to focus on now, drawing from tasks, cases AND action items. Label each so it's clear which area it's from (e.g. prefix cases with "Case:" and action items with "Action:").\n` +
-    `- Call out anything overdue or due today first.\n` +
+    `- Give ONE prioritised list of the most important things to focus on now (at most 6; fewer if there are fewer items), drawing from tasks, cases AND action items. Label each so it's clear which area it's from (e.g. prefix cases with "Case:" and action items with "Action:").\n` +
+    `- Put anything overdue or due today at the top of that list and say so on the item. Every item appears exactly once — never repeat an item under a second heading.\n` +
+    `- Do not mention areas that are empty, and never say nothing is assigned when the list has items.\n` +
     `- End with one short encouraging line.\n` +
     `Use Google Chat formatting ONLY: *bold*, _italic_, and "- " bullets. No markdown headings (#), no tables, no code blocks. ` +
     `Keep it under 1400 characters. Output only the message text.`;
@@ -224,10 +225,16 @@ serve(async (req) => {
           .eq("user_id", profile.id)
           .neq("status", "closed"),
         sb.from("action_items")
-          .select("description, status, priority, due_date")
+          // Inner join on the case: an action item left open on a CLOSED case
+          // is dead work — a Jul 2026 item on a closed complaint was still
+          // being flagged "urgent, overdue" twice a day in December.
+          .select("description, status, priority, due_date, cases!inner(status)")
           .eq("assigned_to_email", profile.email ?? "__none__")
-          .neq("status", "done"),
+          .neq("status", "done")
+          .neq("cases.status", "closed"),
       ]);
+      // A failed query must not read as "nothing open".
+      for (const r of [taskRes, caseRes, actionRes]) if (r.error) throw r.error;
 
       const data: FocusData = {
         tasks: (taskRes.data ?? []) as Task[],
