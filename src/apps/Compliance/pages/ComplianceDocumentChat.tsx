@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { useISO } from '../contexts/ISOContext';
 import { useActions } from '../contexts/ActionsContext';
@@ -21,11 +21,18 @@ import { supabase } from '@portal/lib/supabase';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
+// A user message that answers interview question N carries `questionIndex: N`.
+// `-1` = a user message that is NOT an answer (e.g. a rejected re-answer attempt).
+// Messages saved before this field existed have none and are resolved by position.
+type AnswerMessage = ChatMessage & { questionIndex?: number };
+
+const EMPTY_QUESTIONS: { question: string; hint?: string }[] = [];
+
 export default function ComplianceDocumentChat() {
   const { docId } = useParams<{ docId: string }>();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { getDocument, updateDocument, addMessage, companyProfile, snapshotProfileFor, approveDocument } = useISO();
+  const { getDocument, updateDocument, addMessage, companyProfile, snapshotProfileFor, approveDocument, remoteReady } = useISO();
   const { createAction, closeAction } = useActions();
   const { user, userRole } = useAuth();
   const [input, setInput] = useState('');
@@ -34,15 +41,52 @@ export default function ComplianceDocumentChat() {
   const [isCheckingKB, setIsCheckingKB] = useState(false);
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [kbSuggestion, setKbSuggestion] = useState<string | null>(null);
+  const [kbGrounded, setKbGrounded] = useState(true);
   const [reanswerMode, setReanswerMode] = useState<{ questionIndex: number; actionId: string | null; questionText: string } | null>(null);
   const [editingMode, setEditingMode] = useState(false);
   const [isListening, setIsListening] = useState(false);
-  const pendingQuestionIndexRef = useRef<number | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<any>(null);
   const isListeningRef = useRef(false);
   const doc = getDocument(docId || '');
+  const questionList = (docId && DOCUMENT_QUESTIONS[docId]) || EMPTY_QUESTIONS;
+
+  // Which message answers which question. Derived from an explicit per-message
+  // index (not "the nth user message"), so re-answers, edits and rejected
+  // attempts can no longer shift every later answer by one.
+  const answerState = useMemo(() => {
+    const byIndex = new Map<number, AnswerMessage>();
+    const indexByMsgId = new Map<string, number>();
+    let legacy = 0;
+    for (const m of (doc?.messages ?? []) as AnswerMessage[]) {
+      if (m.role !== 'user') continue;
+      const qi = typeof m.questionIndex === 'number' ? m.questionIndex : legacy++;
+      if (qi < 0 || qi >= questionList.length) continue;
+      const prev = byIndex.get(qi);
+      if (prev) indexByMsgId.delete(prev.id);
+      byIndex.set(qi, m);
+      indexByMsgId.set(m.id, qi);
+    }
+    let next = 0;
+    while (next < questionList.length && byIndex.has(next)) next++;
+    return { byIndex, indexByMsgId, next };
+  }, [doc?.messages, questionList]);
+
+  // Stamp every user message with its resolved index before rewriting the list,
+  // so legacy (position-resolved) messages keep their meaning afterwards.
+  const stampAnswerIndexes = useCallback((messages: ChatMessage[]): AnswerMessage[] =>
+    (messages as AnswerMessage[]).map((m) =>
+      m.role === 'user' && typeof m.questionIndex !== 'number'
+        ? { ...m, questionIndex: answerState.indexByMsgId.get(m.id) ?? -1 }
+        : m,
+    ), [answerState]);
+
+  // What the "Check Knowledge Base" request was for — a late response is
+  // discarded if the user has since moved to another question.
+  const activeQuestionKey = reanswerMode ? `re:${reanswerMode.questionIndex}` : `q:${answerState.next}`;
+  const activeQuestionKeyRef = useRef(activeQuestionKey);
+  activeQuestionKeyRef.current = activeQuestionKey;
 
   const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -52,8 +96,13 @@ export default function ComplianceDocumentChat() {
     scrollToBottom();
   }, [doc?.messages.length, scrollToBottom, kbSuggestion, isEvaluating]);
 
-  // Detect re-answer mode from URL params
+  // Detect re-answer mode from URL params. Waits for the remote state: writing
+  // into a document before the initial sync has merged stamps an empty local
+  // copy as the newest version and overwrites the real one for everyone.
+  const reanswerHandledRef = useRef(false);
   useEffect(() => {
+    if (!remoteReady || reanswerHandledRef.current) return;
+    reanswerHandledRef.current = true;
     const reanswerIdx = searchParams.get('reanswer');
     const actionId = searchParams.get('actionId');
     if (reanswerIdx !== null && actionId && docId) {
@@ -72,11 +121,15 @@ export default function ComplianceDocumentChat() {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [remoteReady]);
 
-  // Initialize: ask first question
+  // Initialize: ask first question — only once the remote state has loaded, and
+  // only if the document is genuinely empty after the merge.
+  const greetedDocRef = useRef<string | null>(null);
   useEffect(() => {
-    if (doc && doc.messages.length === 0 && docId) {
+    if (!remoteReady || !docId || greetedDocRef.current === docId) return;
+    greetedDocRef.current = docId;
+    if (doc && doc.messages.length === 0) {
       const questions = DOCUMENT_QUESTIONS[docId] || [];
       if (questions.length > 0) {
         const q = questions[0];
@@ -91,14 +144,11 @@ export default function ComplianceDocumentChat() {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
+  }, [remoteReady, docId]);
   const getCurrentQuestionIndex = useCallback((): number => {
     if (!doc || !docId) return 0;
-    const questions = DOCUMENT_QUESTIONS[docId] || [];
-    const userMsgCount = doc.messages.filter((m) => m.role === 'user').length;
-    return Math.min(userMsgCount, questions.length - 1);
-  }, [doc, docId]);
+    return Math.max(0, Math.min(answerState.next, questionList.length - 1));
+  }, [doc, docId, answerState, questionList]);
 
   const askNextQuestion = useCallback((nextIndex: number) => {
     if (!docId) return;
@@ -135,24 +185,29 @@ export default function ComplianceDocumentChat() {
         body: { question: questionText, answer: answerText, documentTitle: doc.title, clause: doc.clause, companyProfile },
       });
       if (error) throw error;
-      if (data && !data.satisfactory) {
+      if (data?.error) throw new Error(data.error);
+      if (data && data.satisfactory === false) {
+        const feedback = (typeof data.feedback === 'string' && data.feedback.trim()) || 'Answer needs more detail.';
         await createAction({
           document_id: docId,
           question_index: questionIndex,
           question_text: questionText,
           answer_text: answerText,
-          ai_feedback: data.feedback || 'Answer needs more detail.',
+          ai_feedback: feedback,
         });
         const feedbackMsg: ChatMessage = {
           id: crypto.randomUUID(),
           role: 'assistant',
-          content: `⚠️ **Action Item Created:** ${data.feedback}\n\n_An action item has been created for this question. You can address it later from the dashboard. Moving on..._`,
+          content: `⚠️ **Action Item Created:** ${feedback}\n\n_An action item has been created for this question. You can address it later from the dashboard. Moving on..._`,
           timestamp: new Date(),
         };
         addMessage(docId, feedbackMsg);
       }
     } catch (err) {
+      // The answer is kept; it just was not quality-checked. Say so rather than
+      // silently treating an evaluation failure as a pass.
       console.error('Evaluation failed:', err);
+      toast.warning('Could not quality-check that answer — it was saved without a review.');
     } finally {
       setIsEvaluating(false);
     }
@@ -166,20 +221,24 @@ export default function ComplianceDocumentChat() {
     );
   }
 
-  const questions = DOCUMENT_QUESTIONS[docId] || [];
+  const questions = questionList;
 
   const handleSend = async (text?: string) => {
     const content = (text || input).trim();
-    if (!content || isTyping || isEvaluating) return;
+    // Until the saved state has loaded, a new answer would be stamped newer than
+    // (and could replace) the real document.
+    if (!content || isTyping || isEvaluating || !remoteReady) return;
 
     if (reanswerMode) {
-      // Pass the content through — handleReanswerSend previously read the
-      // (empty) input state, making "Keep suggestion" a silent no-op here.
-      handleReanswerSend(content);
+      // Action-item re-answers are evaluated; a plain edit (incl. "Keep
+      // suggestion" while editing) replaces the answer in place.
+      if (reanswerMode.actionId) handleReanswerSend(content);
+      else handleDirectEdit(content);
       return;
     }
 
-    const questionIndex = getCurrentQuestionIndex();
+    const questionIndex = answerState.next;
+    if (questionIndex >= questions.length) return; // everything is already answered
     const currentQuestion = questions[questionIndex];
 
     if (isListeningRef.current) {
@@ -188,11 +247,12 @@ export default function ComplianceDocumentChat() {
       recognitionRef.current?.stop();
     }
 
-    const userMsg: ChatMessage = {
+    const userMsg: AnswerMessage = {
       id: crypto.randomUUID(),
       role: 'user',
       content,
       timestamp: new Date(),
+      questionIndex,
     };
     addMessage(docId, userMsg);
     if (!text) setInput('');
@@ -202,25 +262,26 @@ export default function ComplianceDocumentChat() {
       await evaluateAnswer(currentQuestion.question, content, questionIndex);
     }
 
-    askNextQuestion(questionIndex + 1);
+    // Next question that has no answer yet (skips any answered out of order).
+    let nextIndex = questionIndex + 1;
+    while (nextIndex < questions.length && answerState.byIndex.has(nextIndex)) nextIndex++;
+    askNextQuestion(nextIndex);
   };
 
   const handleKBCheck = async () => {
     setIsCheckingKB(true);
     setKbSuggestion(null);
+    const requestedFor = activeQuestionKeyRef.current;
     try {
       const currentIdx = reanswerMode ? reanswerMode.questionIndex : getCurrentQuestionIndex();
       const currentQuestion = questions[currentIdx];
       if (!currentQuestion) return;
 
       const previousAnswers: Record<string, string> = {};
-      let qIdx = 0;
-      for (const msg of doc.messages) {
-        if (msg.role === 'user' && qIdx < questions.length) {
-          previousAnswers[questions[qIdx].question] = msg.content;
-          qIdx++;
-        }
-      }
+      questions.forEach((q, i) => {
+        const a = answerState.byIndex.get(i);
+        if (a && i !== currentIdx) previousAnswers[q.question] = a.content;
+      });
 
       const { data, error } = await supabase.functions.invoke('kb-check', {
         body: { question: currentQuestion.question, hint: currentQuestion.hint, documentTitle: doc.title, clause: doc.clause, companyProfile, previousAnswers },
@@ -228,6 +289,11 @@ export default function ComplianceDocumentChat() {
 
       if (error) throw error;
       if (data?.error) throw new Error(data.error);
+      if (typeof data?.answer !== 'string' || !data.answer.trim()) throw new Error('No suggestion was returned — try again.');
+      // The user answered or switched question while this was in flight: a
+      // suggestion for the old question must not be offered under the new one.
+      if (activeQuestionKeyRef.current !== requestedFor) return;
+      setKbGrounded(data.kbItemsUsed !== 0);
       setKbSuggestion(data.answer);
     } catch (err: any) {
       toast.error(err.message || 'Failed to check knowledge base');
@@ -235,14 +301,13 @@ export default function ComplianceDocumentChat() {
       setIsCheckingKB(false);
     }
   };
-
   const handleKeepSuggestion  = () => { if (kbSuggestion) handleSend(kbSuggestion); };
   const handleEditSuggestion  = () => { if (kbSuggestion) { setInput(kbSuggestion); setKbSuggestion(null); } };
   const handleRetrySuggestion = () => { setKbSuggestion(null); handleKBCheck(); };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || !remoteReady) return;
     const reader = new FileReader();
     reader.onload = (event) => {
       const content = event.target?.result as string;
@@ -291,7 +356,20 @@ export default function ComplianceDocumentChat() {
   const parseAndInsertRequirements = async (content: string) => {
     if (!docId || !doc) return;
 
-    // ── Records & Evidence → insert as required supporting docs ──
+    // Bullet → title. Split only on a SPACED dash ("Title — description"); the
+    // old pattern cut at the first hyphen, turning "Non-Conformance Report"
+    // into a required record called "Non".
+    const bulletTitles = (section: string | undefined): string[] =>
+      (section?.match(/^[ \t]*[-*•]\s+.+$/gm) || [])
+        .map((l) => l
+          .replace(/^[ \t]*[-*•]\s+/, '')
+          .split(/\s+[–—-]\s+/)[0]
+          .replace(/\*\*|__/g, '')
+          .replace(/[:;.,]\s*$/, '')
+          .trim())
+        .filter((t) => t.length > 1);
+
+    // ── Records & Evidence → reconcile required supporting docs ──
     const recordsMatch = content.match(
       /##\s+[\d.]*\s*Records?\s*(?:[&and]+\s*Evidence)?[^\n]*\n([\s\S]*?)(?=\n##|\n---|\n#[^#]|$)/i
     );
@@ -299,34 +377,50 @@ export default function ComplianceDocumentChat() {
       // Hardcoded requirements for this doc
       ...SUPPORTING_DOC_REQUIREMENTS.filter((r) => r.documentId === docId).map((r) => r.title),
       // AI-generated items from Records section
-      ...(recordsMatch?.[1].match(/^[-*•]\s+(.+?)(?:\s*[–—-].*)?$/gm) || [])
-        .map((l) => l.replace(/^[-*•]\s+/, '').replace(/\s*[–—-].*$/, '').trim())
-        .filter(Boolean),
+      ...bulletTitles(recordsMatch?.[1]),
     ];
     const uniqueEvidence = [...new Set(evidenceItems)];
 
-    for (const title of uniqueEvidence) {
-      const { data: existing } = await auditSupabase
-        .from('supporting_docs').select('id').eq('document_id', docId).eq('title', title).maybeSingle();
-      if (!existing) {
-        await auditSupabase.from('supporting_docs').insert({
-          document_id: docId,
-          title,
-          description: `Required record for ${doc.title} (Clause ${doc.clause})`,
-          clause: doc.clause,
-          status: 'required',
-        });
-      }
-    }
+    try {
+      const { data: existingRows, error: loadErr } = await auditSupabase
+        .from('compliance_supporting_docs').select('id, title, status, file_path').eq('document_id', docId);
+      if (loadErr) throw loadErr;
+      const rows = (existingRows ?? []) as { id: string; title: string; status: string; file_path: string | null }[];
+      const have = new Set(rows.map((r) => r.title));
 
+      const toInsert = uniqueEvidence.filter((t) => !have.has(t)).map((title) => ({
+        document_id: docId,
+        title,
+        description: `Required record for ${doc.title} (Clause ${doc.clause})`,
+        clause: doc.clause,
+        status: 'required',
+      }));
+      if (toInsert.length > 0) {
+        const { error: insErr } = await auditSupabase.from('compliance_supporting_docs').insert(toInsert);
+        if (insErr) throw insErr;
+      }
+
+      // Drop placeholders the regenerated document no longer lists. Never touch
+      // a row that has a file, and only prune when a Records section was found
+      // (otherwise an unparseable document would wipe the whole list).
+      if (recordsMatch) {
+        const wanted = new Set(uniqueEvidence);
+        const stale = rows.filter((r) => r.status === 'required' && !r.file_path && !wanted.has(r.title)).map((r) => r.id);
+        if (stale.length > 0) {
+          const { error: delErr } = await auditSupabase.from('compliance_supporting_docs').delete().in('id', stale);
+          if (delErr) throw delErr;
+        }
+      }
+    } catch (e: any) {
+      console.warn('[Compliance] could not update required records', e?.message ?? e);
+      toast.warning('Document saved, but the list of required supporting records could not be updated.');
+    }
     // ── Related Documents → notify about uncreated ones ──
     const relatedMatch = content.match(
       /##\s+[\d.]*\s*Related\s*Documents?[^\n]*\n([\s\S]*?)(?=\n##|\n---|\n#[^#]|$)/i
     );
     if (relatedMatch) {
-      const relatedTitles = (relatedMatch[1].match(/^[-*•]\s+(.+?)(?:\s*[–—-].*)?$/gm) || [])
-        .map((l) => l.replace(/^[-*•]\s+/, '').replace(/\s*[–—-].*$/, '').trim())
-        .filter(Boolean);
+      const relatedTitles = bulletTitles(relatedMatch[1]);
 
       // We don't have access to all documents here, so store related docs on the document for audit use
       if (relatedTitles.length > 0) {
@@ -355,6 +449,11 @@ export default function ComplianceDocumentChat() {
           documentTitle: doc.title,
           clause: doc.clause,
           messages: doc.messages.map((m) => ({ role: m.role, content: m.content })),
+          // Structured answers (latest per question, in order) — the server
+          // prefers these over re-deriving Q/A pairs from the chat transcript.
+          answers: questions
+            .map((q, i) => ({ question: q.question, answer: answerState.byIndex.get(i)?.content ?? '' }))
+            .filter((a) => a.answer.trim().length > 0),
           companyProfile,
         }),
       });
@@ -370,6 +469,21 @@ export default function ComplianceDocumentChat() {
       const decoder = new TextDecoder();
       let content = '';
       let buffer = '';
+      let sawDone = false;
+      let streamError: string | null = null;
+
+      const handleLine = (rawLine: string) => {
+        const line = rawLine.replace(/\r$/, '');
+        if (!line.startsWith('data: ')) return;
+        const payload = line.slice(6).trim();
+        if (payload === '[DONE]') { sawDone = true; return; }
+        try {
+          const evt = JSON.parse(payload);
+          if (evt?.error) streamError = String(evt.error);
+          else if (evt?.stop_reason === 'max_tokens') streamError = 'The document was cut off before it finished. Please try again.';
+          else if (typeof evt?.text === 'string') content += evt.text;
+        } catch { /* ignore keep-alives / partial lines */ }
+      };
 
       while (true) {
         const { done, value } = await reader.read();
@@ -377,15 +491,15 @@ export default function ComplianceDocumentChat() {
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() ?? '';
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          const payload = line.slice(6);
-          if (payload === '[DONE]') break;
-          try { content += JSON.parse(payload).text ?? ''; } catch { /* ignore */ }
-        }
+        lines.forEach(handleLine);
       }
+      buffer += decoder.decode();
+      if (buffer) handleLine(buffer);
 
-      if (!content) throw new Error('No content generated');
+      // A stream that reports an error, was truncated, or ended without the
+      // [DONE] sentinel is NOT a finished document — never save it as complete.
+      if (streamError) throw new Error(streamError);
+      if (!sawDone) throw new Error('Document generation was interrupted before it finished. Nothing was saved — please try again.');      if (!content) throw new Error('No content generated');
       updateDocument(docId, { status: 'complete', progress: 100, generatedContent: content });
       snapshotProfileFor(docId);
       await parseAndInsertRequirements(content);
@@ -410,96 +524,118 @@ export default function ComplianceDocumentChat() {
     }
   };
 
+  // Replace the answer to one question in place (or add it if that question has
+  // no answer yet). Returns the new message list.
+  const withAnswerReplaced = (questionIndex: number, content: string): AnswerMessage[] => {
+    const stamped = stampAnswerIndexes(doc.messages);
+    const existing = answerState.byIndex.get(questionIndex);
+    if (existing) return stamped.map((m) => (m.id === existing.id ? { ...m, content, questionIndex } : m));
+    return [...stamped, { id: crypto.randomUUID(), role: 'user', content, timestamp: new Date(), questionIndex }];
+  };
+
   // Direct in-place edit — no AI evaluation, just replace the answer
-  const handleDirectEdit = () => {
-    const content = input.trim();
-    if (!content || !reanswerMode || !docId) return;
-
-    let userCount = 0;
-    const newMessages = doc.messages.map((m) => {
-      if (m.role === 'user') {
-        if (userCount === reanswerMode.questionIndex) {
-          userCount++;
-          return { ...m, content };
-        }
-        userCount++;
-      }
-      return m;
-    });
-
-    updateDocument(docId, { messages: newMessages, status: 'in_progress', generatedContent: undefined } as any);
-    setReanswerMode(null);
-    setEditingMode(false);
-    setInput('');
-    toast.success('Answer updated — regenerate document to apply changes');
-  };
-
-  const handleResetDocument = () => {
-    if (!docId) return;
-    updateDocument(docId, { status: 'not_started', progress: 0, messages: [], generatedContent: undefined } as any);
-    // Re-ask the first question after reset
-    setTimeout(() => {
-      const questions = DOCUMENT_QUESTIONS[docId] || [];
-      if (questions.length > 0) {
-        const q = questions[0];
-        addMessage(docId, {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          content: `Let's start fresh. **${q.question}**${q.hint ? `\n\n_${q.hint}_` : ''}`,
-          timestamp: new Date(),
-        });
-      }
-    }, 50);
-  };
-
-  const handleReanswerSend = async (text?: string) => {
+  const handleDirectEdit = (text?: string) => {
     const content = (text ?? input).trim();
     if (!content || !reanswerMode || !docId) return;
 
     if (isListeningRef.current) { isListeningRef.current = false; setIsListening(false); recognitionRef.current?.stop(); }
 
-    addMessage(docId, { id: crypto.randomUUID(), role: 'user', content, timestamp: new Date() });
+    const hadDocument = !!doc.generatedContent || doc.status === 'complete';
+    updateDocument(docId, { messages: withAnswerReplaced(reanswerMode.questionIndex, content), status: 'in_progress', generatedContent: undefined } as any);
+    setReanswerMode(null);
+    setEditingMode(false);
     setInput('');
+    setKbSuggestion(null);
+    toast.success(hadDocument ? 'Answer updated — regenerate document to apply changes' : 'Answer updated');
+  };
 
+  const handleResetDocument = () => {
+    if (!docId || isEvaluating || isGenerating) return;
+    const q = (DOCUMENT_QUESTIONS[docId] || [])[0];
+    // One update: the re-interview starts immediately, so the document is
+    // in_progress (not "not started") and no timer can race a sync.
+    updateDocument(docId, {
+      status: q ? 'in_progress' : 'not_started',
+      progress: 0,
+      generatedContent: undefined,
+      messages: q ? [{
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: `Let's start fresh. **${q.question}**${q.hint ? `\n\n_${q.hint}_` : ''}`,
+        timestamp: new Date(),
+      }] : [],
+    } as any);
+    setReanswerMode(null);
+    setEditingMode(false);
+    setKbSuggestion(null);
+    setInput('');
+  };
+
+  // Re-answer for an open action item: evaluated first, and only an accepted
+  // answer changes the document or closes the action.
+  const handleReanswerSend = async (text?: string) => {
+    const content = (text ?? input).trim();
+    if (!content || !reanswerMode || !docId || isEvaluating) return;
+    const mode = reanswerMode;
+
+    if (isListeningRef.current) { isListeningRef.current = false; setIsListening(false); recognitionRef.current?.stop(); }
+
+    setInput('');
+    setKbSuggestion(null);
     setIsEvaluating(true);
     try {
-      const { data } = await supabase.functions.invoke('evaluate-answer', {
-        body: { question: reanswerMode.questionText, answer: content, documentTitle: doc.title, clause: doc.clause, companyProfile },
+      const { data, error } = await supabase.functions.invoke('evaluate-answer', {
+        body: { question: mode.questionText, answer: content, documentTitle: doc.title, clause: doc.clause, companyProfile },
       });
+      // functions.invoke does not throw on a 4xx/5xx — it returns `error`.
+      if (error) throw error;
+      if (data?.error) throw new Error(data.error);
+      if (typeof data?.satisfactory !== 'boolean') throw new Error('Unexpected evaluation response');
 
-      if (data?.satisfactory) {
-        if (reanswerMode.actionId) await closeAction(reanswerMode.actionId);
-        addMessage(docId, {
+      if (data.satisfactory) {
+        if (mode.actionId) await closeAction(mode.actionId);
+        const hadDocument = !!doc.generatedContent || doc.status === 'complete';
+        const resolvedMsg: ChatMessage = {
           id: crypto.randomUUID(),
           role: 'assistant',
-          content: reanswerMode.actionId
+          content: (mode.actionId
             ? `✅ **Action Item Resolved!** Your improved answer has been accepted and the action item has been closed.`
-            : `✅ **Answer Updated!** Your revised answer has been accepted.`,
+            : `✅ **Answer Updated!** Your revised answer has been accepted.`)
+            + (hadDocument ? `\n\n_The document was written from the old answer — click **CREATE DOCUMENT** to regenerate it._` : ''),
           timestamp: new Date(),
-        });
-        toast.success(reanswerMode.actionId ? 'Action item resolved!' : 'Answer updated!');
+        };
+        // The accepted answer REPLACES the original (it used to be appended and
+        // never reached the document), and a finished document goes back to
+        // in-progress so it can be regenerated from the new answer.
+        updateDocument(docId, {
+          messages: [...withAnswerReplaced(mode.questionIndex, content), resolvedMsg],
+          ...(hadDocument ? { status: 'in_progress', generatedContent: undefined } : {}),
+        } as any);
+        toast.success(mode.actionId ? 'Action item resolved!' : 'Answer updated!');
+        setReanswerMode(null);
+        setEditingMode(false);
       } else {
+        // Keep re-answer mode so the next attempt is still for THIS question.
+        const feedback = (typeof data.feedback === 'string' && data.feedback.trim()) || 'Please provide more detail.';
+        const attempt: AnswerMessage = { id: crypto.randomUUID(), role: 'user', content, timestamp: new Date(), questionIndex: -1 };
+        addMessage(docId, attempt);
         addMessage(docId, {
           id: crypto.randomUUID(),
           role: 'assistant',
-          content: `⚠️ **Still needs improvement:** ${data?.feedback || 'Please provide more detail.'}\n\n_Try answering again with more specifics._`,
+          content: `⚠️ **Still needs improvement:** ${feedback}\n\n_Try answering again with more specifics._`,
           timestamp: new Date(),
         });
       }
-    } catch {
-      // Evaluation failed (network/service) — do NOT close the action item;
-      // a failure must never auto-resolve an open compliance action.
-      toast.error('Could not evaluate the answer — the action item stays open. Please try again.');
+    } catch (err: any) {
+      // Evaluation failed (network/service) — do NOT close the action item and
+      // do NOT report it as a weak answer. Stay in re-answer mode with the text.
+      console.error('Re-answer evaluation failed:', err);
+      setInput(content);
+      toast.error('Could not evaluate the answer — nothing was changed and the action item stays open. Please try again.');
     } finally {
       setIsEvaluating(false);
-      const savedIndex = pendingQuestionIndexRef.current;
-      setReanswerMode(null);
-      setEditingMode(false);
-      pendingQuestionIndexRef.current = null;
-      if (savedIndex !== null && doc.status !== 'complete') askNextQuestion(savedIndex);
     }
   };
-
   const isAllAnswered = doc.progress >= 100;
 
   const isAdmin = userRole === 'admin';
@@ -537,7 +673,7 @@ export default function ComplianceDocumentChat() {
               Clause {doc.clause}{user?.email ? ` · ${user.email.split('@')[0]}` : ''}
             </p>
           </div>
-          <Button variant="ghost" size="icon" onClick={handleResetDocument} title="Reset chat">
+          <Button variant="ghost" size="icon" onClick={handleResetDocument} disabled={isEvaluating || isGenerating || !remoteReady} title="Reset chat">
             <RefreshCw className="h-4 w-4" />
           </Button>
           {isAdmin && hasUnapprovedChanges && (
@@ -567,16 +703,9 @@ export default function ComplianceDocumentChat() {
         <div className="mx-auto max-w-4xl space-y-4">
           <AnimatePresence>
             {doc.messages.map((msg) => {
-              let userQuestionIndex: number | null = null;
-              if (msg.role === 'user') {
-                let count = 0;
-                for (const m of doc.messages) {
-                  if (m.id === msg.id) break;
-                  if (m.role === 'user') count++;
-                }
-                if (count < questions.length) userQuestionIndex = count;
-              }
-
+              // Only the message that currently holds the answer to a question is editable.
+              const userQuestionIndex: number | null =
+                msg.role === 'user' ? (answerState.indexByMsgId.get(msg.id) ?? null) : null;
               return (
                 <motion.div
                   key={msg.id}
@@ -606,7 +735,7 @@ export default function ComplianceDocumentChat() {
                       <button
                         onClick={() => {
                           const q = questions[userQuestionIndex!];
-                          pendingQuestionIndexRef.current = getCurrentQuestionIndex();
+                          setKbSuggestion(null);
                           setInput(msg.content);
                           setReanswerMode({ questionIndex: userQuestionIndex!, actionId: null, questionText: q.question });
                         }}
@@ -629,7 +758,7 @@ export default function ComplianceDocumentChat() {
                 <div className="rounded-2xl rounded-br-md border border-primary/30 bg-primary/5 px-4 py-3">
                   <div className="flex items-center gap-1.5 text-xs font-medium text-primary mb-1.5">
                     <Sparkles className="h-3 w-3" />
-                    AI Suggestion
+                    {kbGrounded ? 'AI Suggestion' : 'AI Suggestion — general guidance, not from your knowledge base'}
                   </div>
                   <p className="text-sm text-foreground leading-relaxed">{kbSuggestion}</p>
                 </div>
@@ -674,7 +803,7 @@ export default function ComplianceDocumentChat() {
         <div className="border-t border-border px-6 py-4">
           <div className="mx-auto max-w-4xl">
             <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }}>
-              <Button onClick={handleCreateDocument} disabled={isGenerating} className="w-full gap-2 py-6 text-lg font-bold glow-gold" size="lg">
+              <Button onClick={handleCreateDocument} disabled={isGenerating || !remoteReady} className="w-full gap-2 py-6 text-lg font-bold glow-gold" size="lg">
                 {isGenerating
                   ? <><Loader2 className="h-5 w-5 animate-spin" /> Generating Document...</>
                   : <><FileDescriptionIcon className="h-5 w-5" /> CREATE DOCUMENT</>}
@@ -710,7 +839,7 @@ export default function ComplianceDocumentChat() {
             </div>
             <div className="space-y-1.5 max-h-60 overflow-y-auto">
               {questions.map((q, idx) => {
-                const existingAnswer = doc.messages.filter((m) => m.role === 'user')[idx]?.content || '';
+                const existingAnswer = answerState.byIndex.get(idx)?.content || '';
                 return (
                   <button
                     key={idx}
@@ -738,7 +867,7 @@ export default function ComplianceDocumentChat() {
             <div className="mx-auto max-w-4xl mb-2 flex items-center gap-2 text-xs text-muted-foreground">
               <Pencil className="h-3.5 w-3.5" />
               <span>Editing Q{reanswerMode.questionIndex + 1}: <span className="text-foreground">{reanswerMode.questionText}</span></span>
-              <Button variant="ghost" size="sm" className="ml-auto h-6 text-xs" onClick={() => { setReanswerMode(null); setInput(''); }}>Cancel</Button>
+              <Button variant="ghost" size="sm" className="ml-auto h-6 text-xs" disabled={isEvaluating} onClick={() => { setReanswerMode(null); setInput(''); setKbSuggestion(null); }}>Cancel</Button>
             </div>
           )}
           <div className="mx-auto flex max-w-4xl items-center gap-2">
@@ -769,12 +898,12 @@ export default function ComplianceDocumentChat() {
                 }
               }}
               placeholder={reanswerMode ? 'Type your improved answer...' : 'Type your answer...'}
-              disabled={isTyping || isEvaluating}
+              disabled={isTyping || isEvaluating || !remoteReady}
               rows={1}
               className="flex-1 rounded-xl border border-input bg-secondary px-4 py-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50 resize-none overflow-y-auto"
               style={{ maxHeight: 200 }}
             />
-            <Button onClick={() => { if (reanswerMode?.actionId) handleReanswerSend(); else if (reanswerMode) handleDirectEdit(); else handleSend(); }} size="icon" disabled={!input.trim() || isTyping || isEvaluating}>
+            <Button onClick={() => { if (reanswerMode?.actionId) handleReanswerSend(); else if (reanswerMode) handleDirectEdit(); else handleSend(); }} size="icon" disabled={!input.trim() || isTyping || isEvaluating || !remoteReady}>
               <Send className="h-4 w-4" />
             </Button>
           </div>

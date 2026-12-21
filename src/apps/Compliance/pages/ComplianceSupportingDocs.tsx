@@ -4,6 +4,7 @@ import { useAuth } from '@guide/contexts/AuthContext';
 import { useISO } from '../contexts/ISOContext';
 import { auditSupabase } from '../client';
 import { SUPPORTING_DOC_REQUIREMENTS } from '../lib/supporting-docs';
+import { EVIDENCE_BUCKET, evidenceKey, useCompanyDomain, validateEvidenceFile } from '../lib/evidence';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ArrowLeft, Upload, CheckCircle2, FileText, Trash2, Loader2, FolderOpen } from 'lucide-react';
 import { ShieldCheck } from '@portal/components/icons';
@@ -29,6 +30,7 @@ export default function ComplianceSupportingDocs() {
   const navigate = useNavigate();
   const { user } = useAuth();
   const { companyProfile } = useISO();
+  const companyDomain = useCompanyDomain();
   const [docs, setDocs] = useState<UploadedDoc[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState<string | null>(null);
@@ -36,8 +38,8 @@ export default function ComplianceSupportingDocs() {
   const [activeRequirementId, setActiveRequirementId] = useState<string | null>(null);
 
   const fetchDocs = useCallback(async () => {
-    const { data, error } = await auditSupabase.from('supporting_docs').select('*');
-    if (error) console.error('Failed to load supporting docs:', error);
+    const { data, error } = await auditSupabase.from('compliance_supporting_docs').select('*');
+    if (error) { console.error('Failed to load supporting docs:', error); toast.error('Could not load supporting documents'); }
     else setDocs((data as UploadedDoc[]) || []);
     setLoading(false);
   }, []);
@@ -61,31 +63,39 @@ export default function ComplianceSupportingDocs() {
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !activeRequirementId || !user?.id) return;
+    if (!file || !activeRequirementId || !user?.id || !companyDomain) return;
 
     const requirement = SUPPORTING_DOC_REQUIREMENTS.find((r) => r.id === activeRequirementId);
     if (!requirement) return;
 
+    const invalid = validateEvidenceFile(file);
+    if (invalid) {
+      toast.error(invalid);
+      setActiveRequirementId(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
     setUploading(activeRequirementId);
+    // Unique key per upload: the new object never overwrites the one it replaces.
+    const filePath = evidenceKey(companyDomain, requirement.documentId, activeRequirementId, file.name);
     try {
-      const filePath = `${user!.id}/${activeRequirementId}/${file.name}`;
-      const { error: uploadError } = await auditSupabase.storage.from('evidence').upload(filePath, file, { upsert: true });
+      const { error: uploadError } = await auditSupabase.storage.from(EVIDENCE_BUCKET).upload(filePath, file);
       if (uploadError) throw uploadError;
 
       const existing = getUploadedDoc(activeRequirementId);
-      if (existing) await auditSupabase.from('supporting_docs').delete().eq('id', existing.id);
-
-      // Also fill any pre-existing 'required' row the document chat created for
-      // this requirement (matched by human title) instead of duplicating it.
-      const { data: requiredRow } = await auditSupabase
-        .from('supporting_docs').select('id')
+      // A pre-existing 'required' row the document chat created for this
+      // requirement (matched by human title) is filled rather than duplicated.
+      const { data: requiredRow, error: lookupError } = await auditSupabase
+        .from('compliance_supporting_docs').select('id')
         .eq('document_id', requirement.documentId)
         .eq('title', requirement.title)
         .eq('status', 'required')
+        .limit(1)
         .maybeSingle();
-      if (requiredRow) await auditSupabase.from('supporting_docs').delete().eq('id', requiredRow.id);
+      if (lookupError) throw lookupError;
 
-      const { error: insertError } = await auditSupabase.from('supporting_docs').insert({
+      const fields = {
         document_id: requirement.documentId,
         title: requirement.title,
         description: requirement.description,
@@ -96,8 +106,28 @@ export default function ComplianceSupportingDocs() {
         uploaded_by: user!.id,
         uploaded_at: new Date().toISOString(),
         status: 'uploaded',
-      });
-      if (insertError) throw insertError;
+      };
+
+      // Update in place (one statement) instead of delete-then-insert, so a
+      // failure can never leave the requirement with no row at all.
+      const targetId = existing?.id ?? requiredRow?.id;
+      const { error: writeError } = targetId
+        ? await auditSupabase.from('compliance_supporting_docs').update(fields).eq('id', targetId)
+        : await auditSupabase.from('compliance_supporting_docs').insert(fields);
+      if (writeError) {
+        // Don't leave an unreferenced object behind.
+        await auditSupabase.storage.from(EVIDENCE_BUCKET).remove([filePath]);
+        throw writeError;
+      }
+
+      // Row now points at the new file — only now clean up what it superseded.
+      if (existing && requiredRow && requiredRow.id !== existing.id) {
+        await auditSupabase.from('compliance_supporting_docs').delete().eq('id', requiredRow.id);
+      }
+      if (existing?.file_path && existing.file_path !== filePath) {
+        const { error: rmError } = await auditSupabase.storage.from(EVIDENCE_BUCKET).remove([existing.file_path]);
+        if (rmError) console.warn('[Compliance] could not remove superseded evidence file', rmError.message);
+      }
 
       toast.success(`Uploaded: ${file.name}`);
       await fetchDocs();
@@ -114,15 +144,20 @@ export default function ComplianceSupportingDocs() {
     const uploaded = getUploadedDoc(requirementId);
     if (!uploaded) return;
     try {
-      if (uploaded.file_path) await auditSupabase.storage.from('evidence').remove([uploaded.file_path]);
-      await auditSupabase.from('supporting_docs').delete().eq('id', uploaded.id);
+      // File first, and stop if it fails — otherwise the UI says "removed"
+      // while the evidence is still sitting in storage.
+      if (uploaded.file_path) {
+        const { error: rmError } = await auditSupabase.storage.from(EVIDENCE_BUCKET).remove([uploaded.file_path]);
+        if (rmError) throw rmError;
+      }
+      const { error: delError } = await auditSupabase.from('compliance_supporting_docs').delete().eq('id', uploaded.id);
+      if (delError) throw delError;
       toast.success('File removed');
       await fetchDocs();
     } catch (err: any) {
       toast.error(err.message || 'Failed to delete');
     }
   };
-
   const uploadedCount = SUPPORTING_DOC_REQUIREMENTS.filter((r) => getUploadedDoc(r.id)).length;
   const totalCount = SUPPORTING_DOC_REQUIREMENTS.length;
   const progress = totalCount > 0 ? Math.round((uploadedCount / totalCount) * 100) : 0;

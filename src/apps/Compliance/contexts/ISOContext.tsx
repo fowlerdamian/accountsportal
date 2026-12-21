@@ -1,10 +1,11 @@
-import { createContext, useContext, useState, useCallback, useEffect, useLayoutEffect, useRef, ReactNode } from 'react';
+import { createContext, useContext, useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, ReactNode } from 'react';
 import { ISODocument, ISO_DOCUMENTS, ChatMessage, AuditResult, stampVersionRow } from '../lib/iso-documents';
 import {
   CompanyProfile, CompanyOverrides,
   deriveCompanyProfile, profileSnapshot, PUSHABLE_FIELDS,
 } from '../lib/company-profile';
 import { supabase as portalSupabase } from '@portal/lib/supabase';
+import { toast } from 'sonner';
 import { useAuth as usePortalAuth } from '@portal/context/AuthContext';
 
 const DOCS_KEY = 'compliance_documents';
@@ -12,6 +13,9 @@ const SIGNATURE_KEY = 'compliance_director_signature';
 const OVERRIDES_KEY = 'compliance_company_overrides';
 const LOGO_KEY = 'compliance_company_logo';
 const AUDITED_KEY = 'compliance_audited_docs';
+const FIELDS_AT_KEY = 'compliance_fields_at';
+const DRIVE_KEY = 'compliance_drive_folder_id';
+const SYNC_TOAST_ID = 'compliance-sync-error';
 const STATE_DOMAIN_KEY = 'compliance_state_owner_domain';
 const BACKUP_KEY_PREFIX = 'compliance_pre_sync_backup_';
 const REMOTE_TABLE = 'compliance_app_state';
@@ -44,8 +48,13 @@ interface ISOContextType {
   driveFolderId: string | null;
   setDriveFolderId: (id: string | null) => void;
   snapshotProfileFor: (docId: string) => void;
-  pushProfileToDocuments: () => PushResult;
+  /** Pass the overrides being saved in the same click — state has not committed yet. */
+  pushProfileToDocuments: (overridesOverride?: CompanyOverrides) => PushResult;
   syncState: 'idle' | 'loading' | 'saving' | 'error';
+  /** True once the initial remote load has settled (success or failure). Pages must
+   *  not write system messages into documents before this, or they stamp an empty
+   *  local copy as newer than the real remote one. */
+  remoteReady: boolean;
 }
 
 const ISOContext = createContext<ISOContextType | undefined>(undefined);
@@ -59,7 +68,7 @@ function loadDocuments(): ISODocument[] {
       return ISO_DOCUMENTS.map((doc) => {
         const s = parsed.find((d) => d.id === doc.id);
         return s
-          ? { ...doc, status: s.status as ISODocument['status'], progress: s.progress, messages: s.messages ?? [], generatedContent: s.generatedContent, profileSnapshot: s.profileSnapshot, approvedContent: s.approvedContent, approvedAt: s.approvedAt, approvedBy: s.approvedBy, version: s.version, updatedAt: s.updatedAt, rev: s.rev, relatedDocuments: s.relatedDocuments }
+          ? { ...doc, status: s.status as ISODocument['status'], progress: s.progress, messages: s.messages ?? [], generatedContent: s.generatedContent, profileSnapshot: s.profileSnapshot, approvedContent: s.approvedContent, approvedAt: s.approvedAt, approvedBy: s.approvedBy, version: s.version, updatedAt: s.updatedAt, rev: s.rev, relatedDocuments: s.relatedDocuments, auditedAt: s.auditedAt }
           : { ...doc, status: 'not_started' as const, progress: 0, messages: [] };
       });
     }
@@ -75,7 +84,7 @@ function loadAuditedDocs(): Set<string> { try { const raw = localStorage.getItem
 function escapeRegex(s: string): string { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
 // Serializable subset of doc state stored in Supabase + localStorage
-type DocStateSlim = Pick<ISODocument, 'id' | 'status' | 'progress' | 'messages' | 'generatedContent' | 'profileSnapshot' | 'approvedContent' | 'approvedAt' | 'approvedBy' | 'version' | 'updatedAt' | 'rev' | 'relatedDocuments'>;
+type DocStateSlim = Pick<ISODocument, 'id' | 'status' | 'progress' | 'messages' | 'generatedContent' | 'profileSnapshot' | 'approvedContent' | 'approvedAt' | 'approvedBy' | 'version' | 'updatedAt' | 'rev' | 'relatedDocuments' | 'auditedAt'>;
 
 const nowISO = () => new Date().toISOString();
 
@@ -85,7 +94,15 @@ interface SharedState {
   logo: string | null;
   signature: string | null;
   driveFolderId?: string | null;
+  /** When each non-document field was last set (ISO). Lets an edit or a REMOVAL
+   *  win over an older value instead of "non-empty always wins". */
+  fieldsAt?: FieldsAt;
 }
+
+type StampedField = 'overrides' | 'logo' | 'signature' | 'driveFolderId';
+type FieldsAt = Partial<Record<StampedField, string>>;
+
+function loadFieldsAt(): FieldsAt { try { const raw = localStorage.getItem(FIELDS_AT_KEY); return raw ? JSON.parse(raw) : {}; } catch { return {}; } }
 
 function docsToSlim(documents: ISODocument[]): DocStateSlim[] {
   return documents.map((d) => ({
@@ -102,6 +119,7 @@ function docsToSlim(documents: ISODocument[]): DocStateSlim[] {
     updatedAt: d.updatedAt,
     rev: d.rev,
     relatedDocuments: d.relatedDocuments,
+    auditedAt: d.auditedAt,
   }));
 }
 
@@ -110,7 +128,7 @@ function slimToDocs(slim: DocStateSlim[] | undefined | null): ISODocument[] {
   return ISO_DOCUMENTS.map((doc) => {
     const s = list.find((d) => d.id === doc.id);
     return s
-      ? { ...doc, status: s.status as ISODocument['status'], progress: s.progress ?? 0, messages: s.messages ?? [], generatedContent: s.generatedContent, profileSnapshot: s.profileSnapshot, approvedContent: s.approvedContent, approvedAt: s.approvedAt, approvedBy: s.approvedBy, version: s.version, updatedAt: s.updatedAt, rev: s.rev, relatedDocuments: s.relatedDocuments }
+      ? { ...doc, status: s.status as ISODocument['status'], progress: s.progress ?? 0, messages: s.messages ?? [], generatedContent: s.generatedContent, profileSnapshot: s.profileSnapshot, approvedContent: s.approvedContent, approvedAt: s.approvedAt, approvedBy: s.approvedBy, version: s.version, updatedAt: s.updatedAt, rev: s.rev, relatedDocuments: s.relatedDocuments, auditedAt: s.auditedAt }
       : { ...doc, status: 'not_started' as const, progress: 0, messages: [] };
   });
 }
@@ -142,8 +160,13 @@ function stableStringify(v: unknown): string {
   const keys = Object.keys(v as Record<string, unknown>).sort();
   return '{' + keys.map((k) => JSON.stringify(k) + ':' + stableStringify((v as Record<string, unknown>)[k])).join(',') + '}';
 }
+// Normalise through a JSON round-trip first: in-memory snapshots carry
+// `key: undefined` entries (and possibly Dates) that the jsonb copy does not, so
+// comparing raw values never matched and every realtime echo was re-pushed.
+const jsonNormalise = (v: unknown) => (v === undefined ? null : JSON.parse(JSON.stringify(v)));
+const canonical = (v: unknown) => stableStringify(jsonNormalise(v));
 function sameJson(a: unknown, b: unknown): boolean {
-  try { return stableStringify(a) === stableStringify(b); } catch { return false; }
+  try { return canonical(a) === canonical(b); } catch { return false; }
 }
 
 // ───────── Merge logic — never lose work ─────────
@@ -189,7 +212,9 @@ function pickRicherDoc(a: DocStateSlim | undefined, b: DocStateSlim | undefined)
       if (sa !== sb) winner = sa > sb ? a : b;
       else if (ma !== mb) winner = ma > mb ? a : b;
       else if (la !== lb) winner = la > lb ? a : b;
-      else winner = a;
+      // Deterministic tie-break (NOT "local first") so two clients merging the
+      // same pair always pick the same winner and cannot ping-pong.
+      else winner = canonical(a) >= canonical(b) ? a : b;
     }
   }
 
@@ -209,6 +234,9 @@ function pickRicherDoc(a: DocStateSlim | undefined, b: DocStateSlim | undefined)
     version: latestApproval.version ?? winner.version,
     updatedAt: newerStamp.updatedAt ?? winner.updatedAt,
     rev: Math.max(a.rev ?? 0, b.rev ?? 0) || winner.rev,
+    // "Audited" describes the content, so when both sides hold the same content
+    // it survives whichever side wins the tie.
+    auditedAt: winner.auditedAt ?? ((a.generatedContent ?? '') === (b.generatedContent ?? '') ? (a.auditedAt ?? b.auditedAt) : undefined),
   };
 }
 
@@ -228,47 +256,104 @@ function mergeStates(a: SharedState, b: SharedState): SharedState {
   collect(a.documents);
   collect(b.documents);
 
-  const overrides: CompanyOverrides = { ...(a.overrides ?? {}) };
-  for (const [k, v] of Object.entries(b.overrides ?? {})) {
-    if (typeof v === 'string' && v.trim().length > 0) {
-      // Prefer the non-empty side; if both non-empty, leave the existing one
-      // (a was applied first). This avoids one user clobbering another's edits.
-      if (!overrides[k as keyof CompanyOverrides]) (overrides as any)[k] = v;
-    }
+  // Non-document fields: last writer wins by stamp, so edits AND removals
+  // propagate. A stamped side beats an unstamped (legacy) side; with no stamps
+  // at all fall back to the old "keep whatever has data" union.
+  const at = (s: SharedState, f: StampedField) => { const t = s.fieldsAt?.[f]; return t ? Date.parse(t) || 0 : 0; };
+  const fieldsAt: FieldsAt = {};
+  function pick<T>(f: StampedField, av: T, bv: T, legacy: () => T): T {
+    const ta = at(a, f), tb = at(b, f);
+    if (!ta && !tb) return legacy();
+    // Equal stamps: prefer the side that actually holds a value (a stamp can be
+    // cached locally without its value, e.g. after a storage-quota failure),
+    // then fall back to a deterministic order so both clients agree.
+    const has = (v: unknown) => v != null && v !== '' && !(typeof v === 'object' && Object.keys(v as object).length === 0);
+    const winner = ta !== tb ? (ta > tb ? a : b)
+      : has(av) !== has(bv) ? (has(av) ? a : b)
+      : (canonical(av) >= canonical(bv) ? a : b);
+    fieldsAt[f] = winner.fieldsAt![f]!;
+    return winner === a ? av : bv;
   }
 
-  return {
-    documents: Array.from(byId.values()),
-    overrides,
-    logo: a.logo || b.logo || null,
-    signature: a.signature || b.signature || null,
-    driveFolderId: a.driveFolderId || b.driveFolderId || null,
-  };
-}
+  const overrides = pick<CompanyOverrides>('overrides', a.overrides ?? {}, b.overrides ?? {}, () => {
+    const o: CompanyOverrides = { ...(a.overrides ?? {}) };
+    for (const [k, v] of Object.entries(b.overrides ?? {})) {
+      if (typeof v === 'string' && v.trim().length > 0 && !o[k as keyof CompanyOverrides]) (o as any)[k] = v;
+    }
+    return o;
+  });
+  const logo = pick<string | null>('logo', a.logo ?? null, b.logo ?? null, () => a.logo || b.logo || null);
+  const signature = pick<string | null>('signature', a.signature ?? null, b.signature ?? null, () => a.signature || b.signature || null);
+  const driveFolderId = pick<string | null>('driveFolderId', a.driveFolderId ?? null, b.driveFolderId ?? null, () => a.driveFolderId || b.driveFolderId || null);
 
-// Snapshot the current local state to a timestamped backup key. Keep the last 5.
+  return { documents: Array.from(byId.values()), overrides, logo, signature, driveFolderId, fieldsAt };
+}
+// Snapshot the current local state to a timestamped backup key. Keeps the last 3,
+// trims BEFORE writing (a full store used to throw before the trim ever ran and
+// stay full forever), and leaves out the base64 logo/signature.
 function backupLocal(state: SharedState, reason: string) {
+  const backupKeys = () => Object.keys(localStorage).filter(k => k.startsWith(BACKUP_KEY_PREFIX)).sort();
   try {
+    const keys = backupKeys();
+    while (keys.length >= 3) { const stale = keys.shift(); if (stale) localStorage.removeItem(stale); }
     const key = `${BACKUP_KEY_PREFIX}${new Date().toISOString()}_${reason}`;
-    localStorage.setItem(key, JSON.stringify(state));
-    // Trim to most-recent 15 backups (recovery points if anything goes wrong).
-    const keys = Object.keys(localStorage).filter(k => k.startsWith(BACKUP_KEY_PREFIX)).sort();
-    while (keys.length > 15) {
-      const stale = keys.shift();
-      if (stale) localStorage.removeItem(stale);
+    const payload = JSON.stringify({ ...state, logo: null, signature: null });
+    try {
+      localStorage.setItem(key, payload);
+    } catch {
+      // Quota: drop every older backup and try once more.
+      backupKeys().forEach(k => localStorage.removeItem(k));
+      localStorage.setItem(key, payload);
     }
   } catch {}
 }
 
+// localStorage is global to the browser profile. If the cached Compliance state
+// belongs to a different company domain than the signed-in user, back it up and
+// clear it. Runs synchronously BEFORE the state initialisers read the cache.
+function clearCacheIfOtherOwner(companyDomain: string): boolean {
+  if (!companyDomain) return false;
+  try {
+    const owner = localStorage.getItem(STATE_DOMAIN_KEY);
+    if (!owner || owner === companyDomain) { localStorage.setItem(STATE_DOMAIN_KEY, companyDomain); return false; }
+    console.warn(`[Compliance] local state belongs to "${owner}" but user is "${companyDomain}" — resetting local cache`);
+    let docs: DocStateSlim[] = [];
+    try { docs = JSON.parse(localStorage.getItem(DOCS_KEY) || '[]'); } catch {}
+    backupLocal({ documents: docs, overrides: loadOverrides(), logo: null, signature: null }, `owner_mismatch_${owner}`);
+    [DOCS_KEY, OVERRIDES_KEY, LOGO_KEY, SIGNATURE_KEY, AUDITED_KEY, FIELDS_AT_KEY, DRIVE_KEY].forEach(k => localStorage.removeItem(k));
+    localStorage.setItem(STATE_DOMAIN_KEY, companyDomain);
+    return true;
+  } catch { return false; }
+}
+
+// One-time migration: "audited" used to live only in this browser's localStorage.
+function loadDocumentsWithLegacyAudit(): ISODocument[] {
+  const docs = loadDocuments();
+  const legacy = loadAuditedDocs();
+  if (legacy.size === 0) return docs;
+  // Migrate once: left in place, the old set would re-mark a document as
+  // audited on every reload, even after its content changed.
+  try { localStorage.removeItem(AUDITED_KEY); } catch {}
+  return docs.map((d) => (legacy.has(d.id) && !d.auditedAt && d.generatedContent ? { ...d, auditedAt: d.updatedAt ?? nowISO() } : d));
+}
 export function ISOProvider({ children }: { children: ReactNode }) {
   const { user } = usePortalAuth();
-  const [documents, setDocuments] = useState<ISODocument[]>(loadDocuments);
+  const companyDomain = (user?.email ?? '').split('@')[1]?.toLowerCase() ?? '';
+  // Must be the first state hook: clears another company's cache before the
+  // initialisers below read it.
+  useState(() => clearCacheIfOtherOwner(companyDomain));
+  const [documents, setDocuments] = useState<ISODocument[]>(loadDocumentsWithLegacyAudit);
   const [auditResults, setAuditResults] = useState<AuditResult[] | null>(null);
-  const [auditedDocIds, setAuditedDocIds] = useState<Set<string>>(loadAuditedDocs);
+  const [fieldsAt, setFieldsAt] = useState<FieldsAt>(loadFieldsAt);
+  const [remoteReady, setRemoteReady] = useState(false);
+  const [writesEnabled, setWritesEnabled] = useState(false);
   const [directorSignature, setDirectorSignatureState] = useState<string | null>(loadSignature);
   const [companyOverrides, setCompanyOverridesState] = useState<CompanyOverrides>(loadOverrides);
   const [companyLogo, setCompanyLogoState] = useState<string | null>(loadLogo);
-  const [driveFolderId, setDriveFolderIdState] = useState<string | null>(null);
+  // Cached like the other fields: its stamp is cached, so starting from null made
+  // "null, stamped" beat the real remote value and unlinked the folder on reload.
+  const [driveFolderId, setDriveFolderIdState] = useState<string | null>(() => { try { return localStorage.getItem(DRIVE_KEY); } catch { return null; } });
+  const [loadNonce, setLoadNonce] = useState(0);
   const [brand, setBrand] = useState<any>(null);
   const [profileFullName, setProfileFullName] = useState<string | null>(null);
   const [syncState, setSyncState] = useState<ISOContextType['syncState']>('idle');
@@ -278,6 +363,8 @@ export function ISOProvider({ children }: { children: ReactNode }) {
   const writesEnabledRef = useRef(false);   // false until we know it's safe to write
   const lastPushedRef = useRef<SharedState | null>(null); // dedupe own-echoes from realtime
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pushFailuresRef = useRef(0);
 
   // Latest local — exposed to realtime callback via ref so we read fresh values
   const latestRef = useRef<SharedState>({
@@ -286,6 +373,7 @@ export function ISOProvider({ children }: { children: ReactNode }) {
     logo: companyLogo,
     signature: directorSignature,
     driveFolderId,
+    fieldsAt,
   });
 
   // Layout effect (not passive) so latestRef is current the instant a render
@@ -298,10 +386,17 @@ export function ISOProvider({ children }: { children: ReactNode }) {
       logo: companyLogo,
       signature: directorSignature,
       driveFolderId,
+      fieldsAt,
     };
-  }, [documents, companyOverrides, companyLogo, directorSignature, driveFolderId]);
+  }, [documents, companyOverrides, companyLogo, directorSignature, driveFolderId, fieldsAt]);
 
-  const companyDomain = (user?.email ?? '').split('@')[1]?.toLowerCase() ?? '';
+  const stampField = useCallback((f: StampedField) => {
+    setFieldsAt((prev) => {
+      const next = { ...prev, [f]: nowISO() };
+      try { localStorage.setItem(FIELDS_AT_KEY, JSON.stringify(next)); } catch {}
+      return next;
+    });
+  }, []);
 
   // ───────── localStorage caches (offline + first-load) ─────────
   // try/catch: this state (logos/signatures are base64, docs hold full chat
@@ -310,43 +405,31 @@ export function ISOProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     try {
       localStorage.setItem(DOCS_KEY, JSON.stringify(docsToSlim(documents)));
-      if (companyDomain) localStorage.setItem(STATE_DOMAIN_KEY, companyDomain);
     } catch (e) {
       console.warn('[Compliance] local cache write failed (quota?)', e);
     }
-  }, [documents, companyDomain]);
+  }, [documents]);
 
-  // ───────── Cross-tenant guard ─────────
-  // localStorage keys are global to the browser profile. If a user from a
-  // DIFFERENT company signs in on the same machine, the previous company's
-  // cached docs/signature/logo must never seed (and then sync into) the new
-  // company's remote state. Back them up, then reset local state to empty.
+  // ───────── Cross-tenant guard (account switch without a reload) ─────────
+  // The first-render case is handled synchronously by clearCacheIfOtherOwner.
+  const guardedDomainRef = useRef(companyDomain);
   useEffect(() => {
-    if (!companyDomain) return;
-    let owner: string | null = null;
-    try { owner = localStorage.getItem(STATE_DOMAIN_KEY); } catch {}
-    if (owner && owner !== companyDomain) {
-      console.warn(`[Compliance] local state belongs to "${owner}" but user is "${companyDomain}" — resetting local cache`);
-      backupLocal(latestRef.current, `owner_mismatch_${owner}`);
-      const empty: SharedState = { documents: [], overrides: {}, logo: null, signature: null, driveFolderId: null };
-      latestRef.current = empty;
-      setDocuments(slimToDocs([]));
-      setCompanyOverridesState({});
-      setCompanyLogoState(null);
-      setDirectorSignatureState(null);
-      setDriveFolderIdState(null);
-      setAuditedDocIds(new Set());
-      try {
-        localStorage.removeItem(DOCS_KEY);
-        localStorage.removeItem(OVERRIDES_KEY);
-        localStorage.removeItem(LOGO_KEY);
-        localStorage.removeItem(SIGNATURE_KEY);
-        localStorage.removeItem(AUDITED_KEY);
-        localStorage.setItem(STATE_DOMAIN_KEY, companyDomain);
-      } catch {}
+    if (!companyDomain || guardedDomainRef.current === companyDomain) {
+      if (companyDomain) guardedDomainRef.current = companyDomain;
+      return;
     }
+    guardedDomainRef.current = companyDomain;
+    if (!clearCacheIfOtherOwner(companyDomain)) return;
+    const empty: SharedState = { documents: [], overrides: {}, logo: null, signature: null, driveFolderId: null, fieldsAt: {} };
+    latestRef.current = empty;
+    lastPushedRef.current = null;
+    setDocuments(slimToDocs([]));
+    setCompanyOverridesState({});
+    setCompanyLogoState(null);
+    setDirectorSignatureState(null);
+    setDriveFolderIdState(null);
+    setFieldsAt({});
   }, [companyDomain]);
-
   // ───────── Brand + profile lookup (read-only, portal-wide) ─────────
   useEffect(() => {
     let cancelled = false;
@@ -394,6 +477,7 @@ export function ISOProvider({ children }: { children: ReactNode }) {
           version: local.version,
           updatedAt: local.updatedAt,
           rev: local.rev,
+          auditedAt: local.auditedAt,
         } as DocStateSlim;
       }
       return d;
@@ -405,7 +489,13 @@ export function ISOProvider({ children }: { children: ReactNode }) {
     setCompanyLogoState(next.logo ?? null);
     setDirectorSignatureState(next.signature ?? null);
     setDriveFolderIdState(next.driveFolderId ?? null);
+    setFieldsAt(next.fieldsAt ?? {});
+    // Keep the ref in step immediately so a second realtime event arriving
+    // before the re-render merges against what we just applied.
+    latestRef.current = { ...next, documents: docs };
     try {
+      localStorage.setItem(FIELDS_AT_KEY, JSON.stringify(next.fieldsAt ?? {}));
+      if (next.driveFolderId) localStorage.setItem(DRIVE_KEY, next.driveFolderId); else localStorage.removeItem(DRIVE_KEY);
       localStorage.setItem(DOCS_KEY, JSON.stringify(docs));
       localStorage.setItem(OVERRIDES_KEY, JSON.stringify(next.overrides ?? {}));
       if (next.logo) localStorage.setItem(LOGO_KEY, next.logo); else localStorage.removeItem(LOGO_KEY);
@@ -413,43 +503,89 @@ export function ISOProvider({ children }: { children: ReactNode }) {
     } catch {}
   }, []);
 
-  const pushLocalToRemote = useCallback(async (snapshot: SharedState, reason: string) => {
+  const pushLocalToRemote = useCallback(async (snapshot: SharedState, reason: string): Promise<boolean> => {
+    if (!companyDomain) return false;
     setSyncState('saving');
-    const { error } = await portalSupabase
-      .from(REMOTE_TABLE)
-      .upsert({ company_domain: companyDomain, state: snapshot as any }, { onConflict: 'company_domain' });
-    if (error) {
+    let errMsg: string | null = null;
+    try {
+      const { error } = await portalSupabase
+        .from(REMOTE_TABLE)
+        .upsert({ company_domain: companyDomain, state: snapshot as any }, { onConflict: 'company_domain' });
+      if (error) errMsg = error.message;
+    } catch (e: any) {
+      errMsg = e?.message ?? 'network error';
+    }
+    if (errMsg) {
       setSyncState('error');
-      console.warn(`[Compliance] sync save failed (${reason})`, error.message);
+      console.warn(`[Compliance] sync save failed (${reason})`, errMsg);
+      // Retry with backoff — sending the latest local state, not this snapshot.
+      pushFailuresRef.current += 1;
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      if (pushFailuresRef.current <= 6) {
+        const delay = Math.min(60_000, 3000 * 2 ** (pushFailuresRef.current - 1));
+        retryTimerRef.current = setTimeout(() => { void pushRef.current(latestRef.current, 'retry'); }, delay);
+      }
       return false;
     }
+    pushFailuresRef.current = 0;
     lastPushedRef.current = snapshot;
     setSyncState('idle');
     return true;
   }, [companyDomain]);
+  const pushRef = useRef(pushLocalToRemote);
+  pushRef.current = pushLocalToRemote;
 
+  // Make a sync failure visible — it used to be console-only, so a whole session
+  // could go unsaved without the user knowing.
+  useEffect(() => {
+    if (syncState === 'error') {
+      toast.error('Compliance changes are not syncing', {
+        id: SYNC_TOAST_ID,
+        duration: Infinity,
+        description: 'Your work is kept in this browser and syncing is being retried. Check your connection before closing the tab.',
+      });
+    } else if (syncState === 'idle') {
+      toast.dismiss(SYNC_TOAST_ID);
+    }
+  }, [syncState]);
+  useEffect(() => () => { toast.dismiss(SYNC_TOAST_ID); }, []);
   // ───────── Initial fetch + realtime subscription ─────────
   useEffect(() => {
     if (!companyDomain) return;
     let cancelled = false;
+    let loadRetryTimer: ReturnType<typeof setTimeout> | null = null;
     setSyncState('loading');
 
+    setRemoteReady(false);
+    setWritesEnabled(false);
+    writesEnabledRef.current = false;
+
     (async () => {
-      const { data, error } = await portalSupabase
-        .from(REMOTE_TABLE)
-        .select('state')
-        .eq('company_domain', companyDomain)
-        .maybeSingle();
+      // Up to 3 attempts — one transient failure used to disable saving for the
+      // whole session.
+      let data: any = null, error: any = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          ({ data, error } = await portalSupabase
+            .from(REMOTE_TABLE)
+            .select('state')
+            .eq('company_domain', companyDomain)
+            .maybeSingle());
+        } catch (e: any) { error = e; }
+        if (!error || cancelled) break;
+        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      }
 
       if (cancelled) return;
 
       if (error) {
         // Fetch failed — we don't know what's on the server, so REFUSE TO WRITE.
         // Local data stays intact; user can keep working offline.
-        console.warn('[Compliance] sync load failed — writes disabled until next reload', error.message);
+        // Pages stay read-only (remoteReady false) and the load is retried.
+        console.warn('[Compliance] sync load failed — retrying in 15s', error.message);
         setSyncState('error');
-        remoteLoadedRef.current = true;
         writesEnabledRef.current = false;
+        loadRetryTimer = setTimeout(() => setLoadNonce((n) => n + 1), 15_000);
         return;
       }
 
@@ -458,27 +594,28 @@ export function ISOProvider({ children }: { children: ReactNode }) {
       const localHasData = hasMeaningfulData(local);
       const remoteHasData = hasMeaningfulData(remote);
 
-      // MERGE — never replace. Take the richest version of each doc, union
-      // overrides, prefer non-empty logo/signature. This way nobody loses
-      // work even if a previous buggy build seeded the wrong state.
+      // MERGE — never replace. Per document: content preservation then recency;
+      // per company field: newest stamp wins.
       const merged = mergeStates(local, remote ?? { documents: [], overrides: {}, logo: null, signature: null });
 
+      let seeded = true;
       if (remoteHasData || localHasData) {
         applyRemoteState(merged, 'merge_on_load');
-        // Push merged back up so the server reflects the union immediately.
+        // Push merged back up only if it adds something the server lacks.
         if (!sameJson(merged, remote)) {
-          await pushLocalToRemote(merged, 'merge_seed');
+          seeded = await pushLocalToRemote(merged, 'merge_seed');
         } else {
           lastPushedRef.current = merged;
         }
       }
-      // else: both empty → nothing to do.
+      if (cancelled) return;
 
       remoteLoadedRef.current = true;
       writesEnabledRef.current = true;
-      setSyncState('idle');
+      setWritesEnabled(true); // state, so the save effect re-runs for edits made meanwhile
+      setRemoteReady(true);
+      if (seeded) setSyncState('idle');
     })();
-
     // Live updates from other users in the same company.
     const channel = portalSupabase
       .channel(`compliance-state-${companyDomain}`)
@@ -498,11 +635,12 @@ export function ISOProvider({ children }: { children: ReactNode }) {
           if (!sameJson(merged, local)) {
             applyRemoteState(merged, 'realtime_merge');
           }
-          // If our merge changed anything the remote didn't include, push it back.
-          if (!sameJson(merged, incoming)) {
-            void pushLocalToRemote(merged, 'realtime_recover');
-          } else {
+          // Push back only when our side genuinely adds something the remote
+          // lacks — and never the same payload twice (loop guard).
+          if (sameJson(merged, incoming)) {
             lastPushedRef.current = incoming;
+          } else if (writesEnabledRef.current && !sameJson(merged, lastPushedRef.current)) {
+            void pushLocalToRemote(merged, 'realtime_recover');
           }
         }
       )
@@ -511,23 +649,38 @@ export function ISOProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
       portalSupabase.removeChannel(channel);
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      if (loadRetryTimer) clearTimeout(loadRetryTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [companyDomain]);
+  }, [companyDomain, loadNonce]);
 
   // ───────── Debounced save to remote whenever local state changes ─────────
   useEffect(() => {
-    if (!companyDomain || !writesEnabledRef.current) return;
+    if (!companyDomain || !writesEnabled) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      // Nothing new since the last push / applied remote → no write, no echo.
+      if (sameJson(latestRef.current, lastPushedRef.current)) return;
       void pushLocalToRemote(latestRef.current, 'mutation');
     }, 400);
+  }, [documents, companyOverrides, companyLogo, directorSignature, driveFolderId, fieldsAt, companyDomain, writesEnabled, pushLocalToRemote]);
 
-    return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+  // Flush a pending save when leaving Compliance or closing the tab — the
+  // debounce used to be cancelled on unmount, dropping the last edit.
+  useEffect(() => {
+    const flush = () => {
+      if (!saveTimerRef.current) return;
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      if (writesEnabledRef.current && !sameJson(latestRef.current, lastPushedRef.current)) {
+        void pushRef.current(latestRef.current, 'flush');
+      }
     };
-  }, [documents, companyOverrides, companyLogo, directorSignature, driveFolderId, companyDomain, pushLocalToRemote]);
-
+    window.addEventListener('pagehide', flush);
+    return () => { window.removeEventListener('pagehide', flush); flush(); };
+  }, []);
   // ───────── Derived profile ─────────
   const companyProfile = deriveCompanyProfile(
     brand,
@@ -540,52 +693,46 @@ export function ISOProvider({ children }: { children: ReactNode }) {
   // ───────── Setters ─────────
   const setDirectorSignature = useCallback((dataUrl: string | null) => {
     setDirectorSignatureState(dataUrl);
+    stampField('signature');
     try {
       if (dataUrl) localStorage.setItem(SIGNATURE_KEY, dataUrl);
       else localStorage.removeItem(SIGNATURE_KEY);
     } catch {}
-  }, []);
+  }, [stampField]);
 
   const setCompanyOverrides = useCallback((overrides: CompanyOverrides) => {
     setCompanyOverridesState(overrides);
+    stampField('overrides');
     try { localStorage.setItem(OVERRIDES_KEY, JSON.stringify(overrides)); } catch {}
-  }, []);
+  }, [stampField]);
 
   const setCompanyLogo = useCallback((dataUrl: string | null) => {
     setCompanyLogoState(dataUrl);
+    stampField('logo');
     try {
       if (dataUrl) localStorage.setItem(LOGO_KEY, dataUrl);
       else localStorage.removeItem(LOGO_KEY);
     } catch {}
-  }, []);
+  }, [stampField]);
 
   const setDriveFolderId = useCallback((id: string | null) => {
     setDriveFolderIdState(id);
-  }, []);
+    stampField('driveFolderId');
+    try { if (id) localStorage.setItem(DRIVE_KEY, id); else localStorage.removeItem(DRIVE_KEY); } catch {}
+  }, [stampField]);
 
+  // "Audited" lives on the document (auditedAt) so it syncs to every user and
+  // device; it used to be a per-browser localStorage set.
   const markDocAudited = useCallback((id: string) => {
-    setAuditedDocIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev).add(id);
-      try { localStorage.setItem(AUDITED_KEY, JSON.stringify([...next])); } catch {}
-      return next;
-    });
+    setDocuments((prev) => prev.map((doc) => (doc.id === id && !doc.auditedAt ? { ...doc, auditedAt: nowISO(), updatedAt: nowISO(), rev: (doc.rev ?? 0) + 1 } : doc)));
+    try { localStorage.removeItem(AUDITED_KEY); } catch {}
   }, []);
 
   const updateDocument = useCallback((id: string, updates: Partial<ISODocument>) => {
-    setDocuments((prev) => prev.map((doc) => (doc.id === id ? { ...doc, ...updates, updatedAt: nowISO(), rev: (doc.rev ?? 0) + 1 } : doc)));
     // A content change invalidates any prior audit — flip the doc back to "needs audit".
-    if (updates.generatedContent !== undefined) {
-      setAuditedDocIds((prev) => {
-        if (!prev.has(id)) return prev;
-        const next = new Set(prev);
-        next.delete(id);
-        try { localStorage.setItem(AUDITED_KEY, JSON.stringify([...next])); } catch {}
-        return next;
-      });
-    }
+    const clearAudit = 'generatedContent' in updates ? { auditedAt: undefined } : {};
+    setDocuments((prev) => prev.map((doc) => (doc.id === id ? { ...doc, ...clearAudit, ...updates, updatedAt: nowISO(), rev: (doc.rev ?? 0) + 1 } : doc)));
   }, []);
-
   const approveDocument = useCallback((id: string, approvedBy: string) => {
     setDocuments((prev) => prev.map((doc) => {
       if (doc.id !== id || !doc.generatedContent) return doc;
@@ -623,11 +770,14 @@ export function ISOProvider({ children }: { children: ReactNode }) {
     ));
   }, [companyProfile]);
 
-  const pushProfileToDocuments = useCallback((): PushResult => {
+  const pushProfileToDocuments = useCallback((overridesOverride?: CompanyOverrides): PushResult => {
     // Compute the transform OUTSIDE the React updater — state updaters must be
     // pure (StrictMode double-invokes them, and deferred runs made the returned
     // counts read as 0 and skipped the audited-flag invalidation).
-    const current = profileSnapshot(companyProfile);
+    const effectiveProfile = overridesOverride
+      ? deriveCompanyProfile(brand, { email: user?.email ?? '', fullName: profileFullName }, { signatureDataUrl: directorSignature }, overridesOverride, { logoDataUrl: companyLogo })
+      : companyProfile;
+    const current = profileSnapshot(effectiveProfile);
     let docsUpdated = 0;
     let replacements = 0;
     let docsScanned = 0;
@@ -662,25 +812,15 @@ export function ISOProvider({ children }: { children: ReactNode }) {
       if (!doc.generatedContent) return doc;
       const newContent = newContentById.get(doc.id);
       if (newContent !== undefined) {
-        return { ...doc, generatedContent: newContent, profileSnapshot: current, updatedAt: nowISO(), rev: (doc.rev ?? 0) + 1 };
+        return { ...doc, generatedContent: newContent, profileSnapshot: current, auditedAt: undefined, updatedAt: nowISO(), rev: (doc.rev ?? 0) + 1 };
       }
       return { ...doc, profileSnapshot: current };
     }));
 
-    // Content changed → those docs need re-auditing.
-    if (newContentById.size > 0) {
-      const touchedIds = [...newContentById.keys()];
-      setAuditedDocIds((prev) => {
-        if (!touchedIds.some((id) => prev.has(id))) return prev;
-        const next = new Set(prev);
-        touchedIds.forEach((id) => next.delete(id));
-        try { localStorage.setItem(AUDITED_KEY, JSON.stringify([...next])); } catch {}
-        return next;
-      });
-    }
-
     return { docsScanned, docsUpdated, replacements };
-  }, [companyProfile]);
+  }, [companyProfile, brand, user?.email, profileFullName, directorSignature, companyLogo]);
+
+  const auditedDocIds = useMemo(() => new Set(documents.filter((d) => d.auditedAt).map((d) => d.id)), [documents]);
 
   const completedCount = documents.filter((d) => d.status === 'complete').length;
   const totalCount = documents.length;
@@ -710,6 +850,7 @@ export function ISOProvider({ children }: { children: ReactNode }) {
       snapshotProfileFor,
       pushProfileToDocuments,
       syncState,
+      remoteReady,
     }}>
       {children}
     </ISOContext.Provider>

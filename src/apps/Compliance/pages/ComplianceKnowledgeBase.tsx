@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useISO } from '../contexts/ISOContext';
 import { supabase } from '@portal/lib/supabase';
+import { useCompanyDomain } from '../lib/evidence';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ArrowLeft, Globe, FileText, Trash2, Plus, Loader2, BookOpen, Upload, X } from 'lucide-react';
 import { BookIcon } from '@portal/components/icons';
@@ -12,6 +12,47 @@ import { toast } from 'sonner';
 import * as pdfjsLib from 'pdfjs-dist';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).href;
+
+const MAX_KB_CHARS = 60_000;
+const MAX_PDF_PAGES = 200;
+
+// functions.invoke() hides the response body on a non-2xx status; the function's
+// own { error } message lives on error.context.
+async function invokeErrorMessage(error: any, fallback: string): Promise<string> {
+  try {
+    const body = await error?.context?.json?.();
+    if (body?.error) return String(body.error);
+  } catch { /* not JSON */ }
+  return error?.message || fallback;
+}
+
+// Postgres text cannot hold NUL, and pdf.js regularly emits it — an insert with
+// one in it used to be rejected server-side.
+const cleanText = (s: string) => s.replace(/\u0000/g, '').replace(/[ \t]+\n/g, '\n').trim();
+
+// Rebuild a page's text from pdf.js items using their positions. Joining every
+// item with a space turned letter-spaced headings into "A U T O M O T I V E",
+// which the AI could not match against anything.
+function pageItemsToText(items: any[]): string {
+  let out = '';
+  let prev: any = null;
+  for (const it of items) {
+    const str: string = it?.str ?? '';
+    if (prev) {
+      const sameLine = Math.abs((it.transform?.[5] ?? 0) - (prev.transform?.[5] ?? 0)) < 2;
+      if (prev.hasEOL || !sameLine) {
+        out += '\n';
+      } else {
+        const gap = (it.transform?.[4] ?? 0) - ((prev.transform?.[4] ?? 0) + (prev.width ?? 0));
+        const size = Math.abs(it.height || prev.height || 10);
+        if (gap > size * 0.2 && !out.endsWith(' ') && !str.startsWith(' ')) out += ' ';
+      }
+    }
+    out += str;
+    if (str || it?.hasEOL) prev = it;
+  }
+  return out.replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n');
+}
 
 interface KBItem {
   id: string;
@@ -25,7 +66,6 @@ interface KBItem {
 
 export default function ComplianceKnowledgeBase() {
   const navigate = useNavigate();
-  const { companyProfile } = useISO();
   const [items, setItems] = useState<KBItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [mode, setMode] = useState<'idle' | 'website' | 'document'>('idle');
@@ -34,7 +74,10 @@ export default function ComplianceKnowledgeBase() {
   const [ingesting, setIngesting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const companyDomain = companyProfile?.email?.split('@')[1]?.toLowerCase() || '';
+  // The knowledge base is scoped (by row-level security and by the edge
+  // functions) to the domain of the SIGNED-IN user. Using the company-profile
+  // email here meant an edited profile email made every item vanish.
+  const companyDomain = useCompanyDomain();
 
   const fetchItems = async () => {
     if (!companyDomain) { setLoading(false); return; }
@@ -46,9 +89,9 @@ export default function ComplianceKnowledgeBase() {
         .eq('company_domain', companyDomain)
         .order('created_at', { ascending: false });
       if (error) throw error;
-      setItems(data || []);
+      setItems((data || []) as KBItem[]);
     } catch (err: any) {
-      toast.error('Failed to load knowledge base');
+      toast.error(`Failed to load knowledge base${err?.message ? `: ${err.message}` : ''}`);
     } finally {
       setLoading(false);
     }
@@ -58,18 +101,21 @@ export default function ComplianceKnowledgeBase() {
 
   const handleDeleteItem = async (id: string) => {
     try {
-      const { error } = await supabase.from('compliance_kb_items').delete().eq('id', id);
+      // A delete that row-level security filters out returns no error and no
+      // rows — ask for the deleted row back so that case is not reported as success.
+      const { data, error } = await supabase.from('compliance_kb_items').delete().eq('id', id).select('id');
       if (error) throw error;
+      if (!data?.length) throw new Error('You do not have permission to remove this item');
       setItems((prev) => prev.filter((i) => i.id !== id));
       toast.success('Item removed from knowledge base');
-    } catch {
-      toast.error('Failed to delete item');
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to delete item');
     }
   };
 
   const handleAddWebsite = async () => {
     if (!urlInput.trim()) { toast.error('Enter a URL'); return; }
-    if (!companyDomain) { toast.error('Company profile email required to scope knowledge base'); return; }
+    if (!companyDomain) { toast.error('Sign in again — could not determine your company'); return; }
     setIngesting(true);
     try {
       let url = urlInput.trim();
@@ -78,10 +124,10 @@ export default function ComplianceKnowledgeBase() {
       const { data, error } = await supabase.functions.invoke('kb-ingest', {
         body: { type: 'website', url, title: titleInput.trim() || undefined, companyDomain },
       });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
+      if (error) throw new Error(await invokeErrorMessage(error, 'Failed to add website'));
+      if (data?.error || !data?.id) throw new Error(data?.error || 'The website was not saved');
 
-      setItems((prev) => [data, ...prev]);
+      setItems((prev) => [data as KBItem, ...prev]);
       setUrlInput('');
       setTitleInput('');
       setMode('idle');
@@ -96,39 +142,59 @@ export default function ComplianceKnowledgeBase() {
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (!companyDomain) { toast.error('Company profile email required'); return; }
+    if (!companyDomain) { toast.error('Sign in again — could not determine your company'); return; }
 
     setIngesting(true);
     try {
       let content = '';
+      let note = '';
+      const lower = file.name.toLowerCase();
 
-      if (file.type === 'application/pdf' || file.name.endsWith('.pdf')) {
+      if (file.type === 'application/pdf' || lower.endsWith('.pdf')) {
         const arrayBuffer = await file.arrayBuffer();
         const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+        const pageCount = Math.min(pdf.numPages, MAX_PDF_PAGES);
         const pages: string[] = [];
-        for (let i = 1; i <= Math.min(pdf.numPages, 30); i++) {
+        let length = 0;
+        let pagesRead = 0;
+        for (let i = 1; i <= pageCount && length < MAX_KB_CHARS; i++) {
           const page = await pdf.getPage(i);
           const textContent = await page.getTextContent();
-          pages.push(textContent.items.map((item: any) => item.str).join(' '));
+          const text = pageItemsToText(textContent.items as any[]);
+          pages.push(text);
+          length += text.length;
+          pagesRead = i;
         }
-        content = pages.join('\n\n');
-      } else if (file.type === 'text/plain' || file.name.endsWith('.txt') || file.name.endsWith('.md')) {
-        content = await file.text();
+        content = cleanText(pages.join('\n\n'));
+        if (!content) {
+          throw new Error('No text could be read from this PDF — it looks like a scan or image. Export it as a text PDF, or paste the content into a .txt file.');
+        }
+        if (pagesRead < pdf.numPages) note = ` (first ${pagesRead} of ${pdf.numPages} pages)`;
+      } else if (file.type === 'text/plain' || lower.endsWith('.txt') || lower.endsWith('.md')) {
+        content = cleanText(await file.text());
+        if (!content) throw new Error('That file is empty');
       } else {
         toast.error('Supported formats: PDF, TXT, MD');
         return;
       }
 
+      if (content.length > MAX_KB_CHARS) {
+        content = content.slice(0, MAX_KB_CHARS);
+        if (!note) note = ` (first ${MAX_KB_CHARS.toLocaleString()} characters)`;
+      }
+
       const title = file.name.replace(/\.[^.]+$/, '');
       const { data, error } = await supabase.functions.invoke('kb-ingest', {
-        body: { type: 'document', title, content: content.slice(0, 60_000), fileName: file.name, companyDomain },
+        body: { type: 'document', title, content, fileName: file.name, companyDomain },
       });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
+      if (error) throw new Error(await invokeErrorMessage(error, 'Failed to process document'));
+      if (data?.error || !data?.id) throw new Error(data?.error || 'The document was not saved');
 
-      setItems((prev) => [data, ...prev]);
+      setItems((prev) => [data as KBItem, ...prev]);
       setMode('idle');
-      toast.success('Document added to knowledge base');
+      // Say so when only part of the file was stored — it used to be cut silently.
+      if (note) toast.warning(`Document added${note}. Split a long document into parts to include all of it.`, { duration: 10_000 });
+      else toast.success('Document added to knowledge base');
     } catch (err: any) {
       toast.error(err.message || 'Failed to process document');
     } finally {
@@ -136,7 +202,6 @@ export default function ComplianceKnowledgeBase() {
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
-
   const typeConfig = {
     document: { icon: FileText, label: 'Document', color: 'text-primary bg-primary/10' },
     website:  { icon: Globe,    label: 'Website',  color: 'text-accent bg-accent/20' },
@@ -270,10 +335,11 @@ export default function ComplianceKnowledgeBase() {
                     <p className="text-xs text-muted-foreground">{item.file_name}</p>
                   )}
                   <p className="text-xs text-muted-foreground mt-1 line-clamp-2 leading-relaxed">
-                    {item.content.slice(0, 200)}…
+                    {(item.content ?? '').slice(0, 200)}{(item.content ?? '').length > 200 ? '…' : ''}
                   </p>
                   <p className="text-[10px] text-muted-foreground/60 mt-1">
-                    Added {new Date(item.created_at).toLocaleDateString()}
+                    Added {item.created_at ? new Date(item.created_at).toLocaleDateString() : '—'}
+                    {' · '}{(item.content ?? '').length.toLocaleString()} characters
                   </p>
                 </div>
                 <Button

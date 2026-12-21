@@ -9,7 +9,8 @@ import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
 import { supabase as portalSupabase } from '@portal/lib/supabase';
 import { auditSupabase } from '../client';
-import { loadHeaderConfig, generatePdf } from '../lib/pdf-export';
+import { loadHeaderConfig, generatePdf, safeClauseForFilename } from '../lib/pdf-export';
+import { EVIDENCE_BUCKET } from '../lib/evidence';
 
 interface SupportingDocLite {
   id: string;
@@ -112,7 +113,7 @@ export default function DriveSyncPanel({ documents, supportingDocs }: DriveSyncP
 
       // 1. Generated QMS procedures — render PDF client-side, ship as base64.
       for (const doc of completedDocs) {
-        const filename = `${safeName(doc.title)}_Clause_${doc.clause}.pdf`;
+        const filename = `${safeName(doc.title)}_Clause_${safeClauseForFilename(doc.clause)}.pdf`;
         setProgress({ current: ok + failed, total: totalToSync, label: filename });
         try {
           const pdf = await generatePdf(
@@ -143,13 +144,15 @@ export default function DriveSyncPanel({ documents, supportingDocs }: DriveSyncP
 
       // 2. Supporting evidence — server fetches the bucket URL itself.
       for (const ev of uploadedEvidence) {
-        const filename = ev.file_name || `Evidence_${ev.id}`;
+        // Evidence lands flat in one Drive folder, so the bare file name is not
+        // unique ("scan.pdf" for two requirements used to replace each other).
+        const filename = `Evidence_Clause_${safeClauseForFilename(ev.clause || '')}_${safeName(ev.title)}_${(ev.file_name || ev.id).replace(/[\\/:*?"<>|]/g, '_')}`;
         setProgress({ current: ok + failed, total: totalToSync, label: filename });
         try {
           // Signed URL (1h) — the drive function fetches it server-side; works
           // even when the evidence bucket is private.
           const { data: urlData, error: urlErr } = await auditSupabase.storage
-            .from('evidence').createSignedUrl(ev.file_path!, 3600);
+            .from(EVIDENCE_BUCKET).createSignedUrl(ev.file_path!, 3600);
           if (urlErr || !urlData?.signedUrl) throw urlErr ?? new Error('No URL');
           const { data, error } = await portalSupabase.functions.invoke('compliance-drive', {
             body: {

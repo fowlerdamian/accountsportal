@@ -67,34 +67,96 @@ function detectImageFormat(url: string): string {
 }
 
 export async function loadHeaderConfig(): Promise<HeaderConfig> {
-  const { data } = await auditSupabase.from('header_config').select('*').limit(1).maybeSingle();
+  const { data } = await auditSupabase.from('compliance_header_config').select('*').limit(1).maybeSingle();
   return (data as HeaderConfig) || DEFAULT_HEADER_CONFIG;
+}
+
+// ── Text sanitising ──
+// The built-in Helvetica/Times/Courier fonts only cover WinAnsi (cp1252). Anything
+// else (≥, →, ✓, ☐ …) prints as garbage, so map the common ones to safe
+// equivalents and replace whatever is left. Applied to EVERY string that reaches
+// pdf.text / pdf.splitTextToSize (see generatePdf).
+const GLYPH_MAP: Record<string, string> = {
+  '\u2265': '>=', '\u2264': '<=', '\u2260': '!=', '\u2248': '~', '\u2212': '-',
+  '\u2192': '->', '\u2190': '<-', '\u2194': '<->', '\u21D2': '=>', '\u21D0': '<=', '\u2191': '^', '\u2193': 'v',
+  '\u2713': '[x]', '\u2714': '[x]', '\u2611': '[x]', '\u2705': '[x]',
+  '\u2610': '[ ]', '\u25A1': '[ ]', '\u25A2': '[ ]',
+  '\u2717': 'x', '\u2718': 'x', '\u2612': '[x]', '\u274C': 'x',
+  '\u25CF': '\u2022', '\u25E6': '-', '\u25AA': '\u2022', '\u25A0': '\u2022', '\u2023': '\u2022', '\u2043': '-', '\u00B7': '\u00B7',
+  '\u2010': '-', '\u2011': '-', '\u2012': '-', '\u2015': '\u2014',
+  '\u2032': "'", '\u2033': '"', '\u201B': "'", '\u201F': '"',
+  '\u00A0': ' ', '\u2002': ' ', '\u2003': ' ', '\u2004': ' ', '\u2005': ' ', '\u2006': ' ', '\u2007': ' ', '\u2008': ' ', '\u2009': ' ', '\u200A': ' ', '\u202F': ' ', '\u205F': ' ', '\u3000': ' ',
+  '\u200B': '', '\u200C': '', '\u200D': '', '\u2060': '', '\uFEFF': '', '\uFE0F': '', '\u00AD': '',
+  '\u2082': '2', '\u2083': '3', '\u2081': '1', '\u2080': '0',
+  '\u26A0': '!', '\u2022': '\u2022',
+};
+// cp1252 characters that live outside Latin-1 but ARE in the standard fonts.
+const WINANSI_EXTRA = '\u20AC\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u017D\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u017E\u0178';
+
+export function pdfSafe(input: string): string {
+  if (!input) return input;
+  let out = '';
+  for (const ch of input) {
+    const mapped = GLYPH_MAP[ch];
+    if (mapped !== undefined) { out += mapped; continue; }
+    const code = ch.codePointAt(0)!;
+    if (ch === '\n' || ch === '\r') { out += ch; continue; }
+    if (ch === '\t') { out += '    '; continue; }
+    if ((code >= 0x20 && code <= 0x7e) || (code >= 0xa1 && code <= 0xff) || WINANSI_EXTRA.includes(ch)) { out += ch; continue; }
+    // Decompose accented letters outside Latin-1 (ā → a); drop combining marks.
+    const base = ch.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+    if (base && base !== ch && /^[\x20-\x7e]+$/.test(base)) { out += base; continue; }
+    if (code >= 0x300 && code <= 0x36f) continue;
+    out += code > 0xffff ? '' : '?'; // emoji are dropped, other unknowns are visible
+  }
+  return out;
 }
 
 // ── Markdown-aware content rendering ──
 
 interface ParsedBlock {
-  type: 'heading1' | 'heading2' | 'heading3' | 'bullet' | 'numbered' | 'paragraph' | 'blank' | 'table' | 'blockquote';
+  type: 'heading1' | 'heading2' | 'heading3' | 'bullet' | 'numbered' | 'paragraph' | 'blank' | 'table' | 'blockquote' | 'code';
   text: string;
   number?: number;
+  /** Nesting level for list items (0 = top level). */
+  level?: number;
   tableRows?: string[][];
   tableHeader?: string[];
 }
 
-function parseMarkdownBlocks(content: string): ParsedBlock[] {
+const listLevel = (leading: string) => Math.min(3, Math.floor(leading.replace(/\t/g, '    ').length / 2));
+
+export function parseMarkdownBlocks(content: string): ParsedBlock[] {
   const lines = content.split('\n');
   const blocks: ParsedBlock[] = [];
-  let numberedCounter = 0;
+  // Counters per nesting level. NOT reset by a blank line — a "loose" list
+  // (items separated by blank lines) is still one list and used to print "1."
+  // for every item.
+  let counters: number[] = [];
+  const resetLists = () => { counters = []; };
+  let inCode = false;
   let i = 0;
 
   while (i < lines.length) {
     const raw = lines[i];
     const line = raw.trimEnd();
 
+    // Fenced code block: print the contents verbatim, without the fences.
+    if (/^\s*(```|~~~)/.test(line)) {
+      inCode = !inCode;
+      resetLists();
+      i++;
+      continue;
+    }
+    if (inCode) {
+      blocks.push({ type: 'code', text: raw.replace(/\t/g, '    ') });
+      i++;
+      continue;
+    }
+
     // Check for table: line starts with | and contains at least one more |
     if (line.trim().startsWith('|') && line.trim().indexOf('|', 1) > 0) {
       const tableRows: string[][] = [];
-      let headerRow: string[] | undefined;
       let hasHeader = false;
 
       while (i < lines.length) {
@@ -108,93 +170,80 @@ function parseMarkdownBlocks(content: string): ParsedBlock[] {
           continue;
         }
 
-        // Parse cells
-        const cells = tLine
-          .split('|')
-          .filter((_, idx, arr) => idx > 0 && idx < arr.length - (tLine.trim().endsWith('|') ? 1 : arr.length))
-          .map(c => stripInlineMarkdown(c.trim()));
-
-        // Cleaner parse: split by | and remove empty first/last from leading/trailing |
-        const rawCells = tLine.split('|');
+        // Split by | and drop the empty first/last cells from leading/trailing |
+        const rawCells = tLine.trim().split(/(?<!\\)\|/);
         const parsedCells: string[] = [];
         for (let ci = 0; ci < rawCells.length; ci++) {
           const cell = rawCells[ci].trim();
           if (ci === 0 && cell === '') continue;
           if (ci === rawCells.length - 1 && cell === '') continue;
-          parsedCells.push(stripInlineMarkdown(cell));
+          parsedCells.push(stripInlineMarkdown(cell.replace(/\\\|/g, '|')));
         }
 
-        if (!hasHeader && tableRows.length === 0) {
-          headerRow = parsedCells;
-        }
         tableRows.push(parsedCells);
         i++;
       }
 
       if (hasHeader && tableRows.length > 0) {
         // First row was the header
-        blocks.push({
-          type: 'table',
-          text: '',
-          tableHeader: tableRows[0],
-          tableRows: tableRows.slice(1),
-        });
+        blocks.push({ type: 'table', text: '', tableHeader: tableRows[0], tableRows: tableRows.slice(1) });
       } else {
-        blocks.push({
-          type: 'table',
-          text: '',
-          tableRows,
-        });
+        blocks.push({ type: 'table', text: '', tableRows });
       }
-      numberedCounter = 0;
+      resetLists();
       continue;
     }
 
     if (line.trim() === '') {
       blocks.push({ type: 'blank', text: '' });
-      numberedCounter = 0;
       i++;
       continue;
     }
+
+    let m: RegExpMatchArray | null;
 
     // Blockquote
     if (/^\s*>\s?/.test(line)) {
       const text = line.replace(/^\s*>\s?/, '').trim();
       blocks.push({ type: 'blockquote', text: stripInlineMarkdown(text) });
-      numberedCounter = 0;
-    // Headings (handle #### as h3 since PDF only supports 3 levels)
-    } else if (line.startsWith('#### ')) {
-      blocks.push({ type: 'heading3', text: stripInlineMarkdown(line.slice(5).trim()) });
-      numberedCounter = 0;
+      resetLists();
+    // Headings (handle #### and deeper as h3 since PDF only supports 3 levels)
+    } else if ((m = line.match(/^#{4,6}\s+(.*)$/))) {
+      blocks.push({ type: 'heading3', text: stripInlineMarkdown(m[1].trim()) });
+      resetLists();
     } else if (line.startsWith('### ')) {
       blocks.push({ type: 'heading3', text: stripInlineMarkdown(line.slice(4).trim()) });
-      numberedCounter = 0;
+      resetLists();
     } else if (line.startsWith('## ')) {
       blocks.push({ type: 'heading2', text: stripInlineMarkdown(line.slice(3).trim()) });
-      numberedCounter = 0;
+      resetLists();
     } else if (line.startsWith('# ')) {
       blocks.push({ type: 'heading1', text: stripInlineMarkdown(line.slice(2).trim()) });
-      numberedCounter = 0;
-    // Horizontal rule / separator lines
+      resetLists();
+    // Horizontal rule / separator lines (a line of underscores is a fill-in
+    // blank, not a rule — it falls through to paragraph)
     } else if (/^-{3,}$/.test(line.trim()) || /^\*{3,}$/.test(line.trim())) {
-      // Skip --- or *** separator lines
-      numberedCounter = 0;
-    // Bullet points
-    } else if (/^\s*[-*•]\s+/.test(line)) {
-      const text = line.replace(/^\s*[-*•]\s+/, '').trim();
-      blocks.push({ type: 'bullet', text: stripInlineMarkdown(text) });
+      resetLists();
+    // Bullet points (nested bullets keep their indent)
+    } else if ((m = line.match(/^(\s*)[-*•+]\s+(.*)$/))) {
+      const level = listLevel(m[1]);
+      counters.length = Math.min(counters.length, level + 1); // deeper numbering ends here
+      blocks.push({ type: 'bullet', text: stripInlineMarkdown(m[2].trim()), level });
     // Numbered lists
-    } else if (/^\s*\d+[.)]\s+/.test(line)) {
-      numberedCounter++;
-      const text = line.replace(/^\s*\d+[.)]\s+/, '').trim();
-      blocks.push({ type: 'numbered', text: stripInlineMarkdown(text), number: numberedCounter });
+    } else if ((m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/))) {
+      const level = listLevel(m[1]);
+      counters.length = Math.min(counters.length, level + 1);
+      // Like CommonMark: the first item sets the start, later items increment.
+      counters[level] = counters[level] ? counters[level] + 1 : parseInt(m[2], 10) || 1;
+      blocks.push({ type: 'numbered', text: stripInlineMarkdown(m[3].trim()), number: counters[level], level });
     // Bold-only lines treated as sub-headings
-    } else if (/^\*\*[^*]+\*\*$/.test(line.trim())) {
+    } else if (/^\*\*[^*]+\*\*:?$/.test(line.trim())) {
       blocks.push({ type: 'heading3', text: stripInlineMarkdown(line.trim()) });
-      numberedCounter = 0;
+      resetLists();
     } else {
       blocks.push({ type: 'paragraph', text: stripInlineMarkdown(line.trim()) });
-      numberedCounter = 0;
+      // An indented continuation line belongs to the list item above it.
+      if (!/^\s{2,}/.test(raw)) resetLists();
     }
     i++;
   }
@@ -202,13 +251,25 @@ function parseMarkdownBlocks(content: string): ParsedBlock[] {
   return blocks;
 }
 
-function stripInlineMarkdown(text: string): string {
+export function stripInlineMarkdown(text: string): string {
   return text
-    .replace(/\*\*(.+?)\*\*/g, '$1')
-    .replace(/\*(.+?)\*/g, '$1')
-    .replace(/__(.+?)__/g, '$1')
-    .replace(/_(.+?)_/g, '$1')
-    .replace(/`(.+?)`/g, '$1');
+    // <br> → real line break (splitTextToSize honours \n)
+    .replace(/<br\s*\/?>/gi, '\n')
+    // images / links: keep the label, show the target
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, '$1')
+    .replace(/\[([^\]]+)\]\((?:<([^>]+)>|([^)\s]+))(?:\s+"[^"]*")?\)/g, (_m, label: string, u1: string, u2: string) => {
+      const url = u1 || u2 || '';
+      if (!url || url.startsWith('#')) return label;
+      return label.trim() === url || `mailto:${label.trim()}` === url ? label : `${label} (${url})`;
+    })
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*(?!\s)(.+?)(?<!\s)\*\*/g, '$1')
+    .replace(/(?<![\w*])\*(?![\s*])(.+?)(?<![\s*])\*(?![\w*])/g, '$1')
+    // Underscore emphasis only at word boundaries: snake_case, e-mail addresses
+    // and fill-in blanks (runs of underscores) must survive.
+    .replace(/(?<![\w_])__(?![\s_])(.+?)(?<![\s_])__(?![\w_])/g, '$1')
+    .replace(/(?<![\w_])_(?![\s_])(.+?)(?<![\s_])_(?![\w_])/g, '$1')
+    .replace(/~~(.+?)~~/g, '$1');
 }
 
 // ── Footer ──
@@ -220,9 +281,9 @@ function drawFooter(
   pageNum: number,
   totalPages: number,
   companyName: string,
-  accentR: number,
-  accentG: number,
-  accentB: number
+  _accentR: number,
+  _accentG: number,
+  _accentB: number
 ) {
   const pageWidth = pdf.internal.pageSize.getWidth();
   const pageHeight = pdf.internal.pageSize.getHeight();
@@ -238,14 +299,27 @@ function drawFooter(
   pdf.setTextColor(140, 140, 140);
   pdf.setFont('helvetica', 'normal');
 
-  // Left: Document title + clause
-  pdf.text(`Document: ${docTitle}  |  Clause ${clause}`, margin, footerY);
+  const centre = pdfSafe(`© ${companyName}`);
+  const right = `Page ${pageNum} of ${totalPages}`;
+  const centreW = pdf.getTextWidth(centre);
+
+  // Left: Document title + clause — shortened so it can never run into the
+  // centred company name.
+  const leftMax = Math.max(20, pageWidth / 2 - centreW / 2 - margin - 3);
+  const suffix = `  |  Clause ${clause}`;
+  let title = pdfSafe(docTitle);
+  let left = `Document: ${title}${suffix}`;
+  while (pdf.getTextWidth(pdfSafe(left)) > leftMax && title.length > 4) {
+    title = title.slice(0, -2).trimEnd();
+    left = `Document: ${title}\u2026${suffix}`;
+  }
+  pdf.text(left, margin, footerY);
 
   // Center: company
-  pdf.text(`© ${companyName}`, pageWidth / 2, footerY, { align: 'center' });
+  pdf.text(centre, pageWidth / 2, footerY, { align: 'center' });
 
   // Right: page
-  pdf.text(`Page ${pageNum} of ${totalPages}`, pageWidth - margin, footerY, { align: 'right' });
+  pdf.text(right, pageWidth - margin, footerY, { align: 'right' });
 }
 
 // ── Main PDF generation ──
@@ -256,14 +330,24 @@ export async function generatePdf(
   hc: HeaderConfig
 ): Promise<jsPDF> {
   const pdf = new jsPDF();
+
+  // Route every string through pdfSafe — one choke point instead of ~30 call sites.
+  const rawText = pdf.text.bind(pdf) as (...a: any[]) => jsPDF;
+  const rawSplit = pdf.splitTextToSize.bind(pdf) as (...a: any[]) => any;
+  const safe = (t: any) => (Array.isArray(t) ? t.map((x) => (typeof x === 'string' ? pdfSafe(x) : x)) : typeof t === 'string' ? pdfSafe(t) : t);
+  (pdf as any).text = (t: any, ...rest: any[]) => rawText(safe(t), ...rest);
+  (pdf as any).splitTextToSize = (t: any, ...rest: any[]) => rawSplit(safe(t), ...rest);
+
   const pageWidth = pdf.internal.pageSize.getWidth();
   const pageHeight = pdf.internal.pageSize.getHeight();
   const margin = 20;
   const contentWidth = pageWidth - margin * 2;
   const footerBuffer = 22; // space reserved for footer
+  const pageBottom = pageHeight - footerBuffer;
+  const pageTop = 20;
   let y = 15;
 
-  const accentColor = hc.accent_color || '#1a1a2e';
+  const accentColor = /^#[0-9a-f]{6}$/i.test(hc.accent_color || '') ? hc.accent_color : '#1a1a2e';
   const r = parseInt(accentColor.slice(1, 3), 16);
   const g = parseInt(accentColor.slice(3, 5), 16);
   const b = parseInt(accentColor.slice(5, 7), 16);
@@ -273,82 +357,82 @@ export async function generatePdf(
   // ── Page header ──
   y += 8;
 
-  // Logo
-  if (companyProfile?.logoUrl) {
-    try {
-      // Load image to get natural aspect ratio
-      const imgDims = await getImageDimensions(companyProfile.logoUrl);
-      const logoHeight = Math.min((hc.logo_size || 60) * 0.4, 25);
-      const logoWidth = imgDims ? logoHeight * (imgDims.width / imgDims.height) : logoHeight;
+  const position = hc.logo_position === 'right' || hc.logo_position === 'center' ? hc.logo_position : 'left';
+  const addressLine = hc.show_address && companyProfile?.address
+    ? `${companyProfile.address}${companyProfile.suburb ? `, ${companyProfile.suburb}` : ''} ${companyProfile.state || ''} ${companyProfile.postcode || ''}`.replace(/\s+/g, ' ').trim()
+    : '';
+  const contactParts: string[] = [];
+  if (hc.show_phone && companyProfile?.phone) contactParts.push(`Ph: ${companyProfile.phone}`);
+  if (hc.show_email && companyProfile?.email) contactParts.push(companyProfile.email);
+  if (hc.show_website && companyProfile?.website) contactParts.push(companyProfile.website);
+  if (hc.show_abn && companyProfile?.abn) contactParts.push(`ABN: ${companyProfile.abn}`);
+  const contactLine = contactParts.join('  |  ');
 
-      const logoX = hc.logo_position === 'right' ? pageWidth - margin - logoWidth
-        : hc.logo_position === 'center' ? (pageWidth - logoWidth) / 2
-        : margin;
-      pdf.addImage(companyProfile.logoUrl, detectImageFormat(companyProfile.logoUrl), logoX, y, logoWidth, logoHeight);
-
-      // Place company name + details next to logo (matching header preview)
-      const textX = hc.logo_position === 'right' ? pageWidth - margin - logoWidth - 4
-        : hc.logo_position === 'center' ? pageWidth / 2
-        : margin + logoWidth + 4;
-      const textAlign = hc.logo_position === 'right' ? 'right' as const
-        : hc.logo_position === 'center' ? 'center' as const
-        : 'left' as const;
-
-      pdf.setFontSize(Math.min(hc.company_name_size || 18, 14));
-      pdf.setTextColor(r, g, b);
-      pdf.setFont('helvetica', 'bold');
-      pdf.text(companyName, textX, y + 6, { align: textAlign });
-
-      // Contact details below name
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7.5);
-      pdf.setTextColor(120, 120, 120);
-      let detailY = y + 11;
-      if (hc.show_address && companyProfile.address) {
-        const addr = `${companyProfile.address}${companyProfile.suburb ? `, ${companyProfile.suburb}` : ''} ${companyProfile.state || ''} ${companyProfile.postcode || ''}`;
-        pdf.text(addr, textX, detailY, { align: textAlign });
-        detailY += 4;
-      }
-      const contactParts: string[] = [];
-      if (hc.show_phone && companyProfile.phone) contactParts.push(`Ph: ${companyProfile.phone}`);
-      if (hc.show_email && companyProfile.email) contactParts.push(companyProfile.email);
-      if (hc.show_website && companyProfile.website) contactParts.push(companyProfile.website);
-      if (hc.show_abn && companyProfile.abn) contactParts.push(`ABN: ${companyProfile.abn}`);
-      if (contactParts.length) {
-        pdf.text(contactParts.join('  |  '), textX, detailY, { align: textAlign });
-        detailY += 4;
-      }
-
-      y += logoHeight + 6;
-    } catch {
-      // skip logo
-    }
-  } else {
-    pdf.setFontSize(hc.company_name_size || 18);
+  /** Company name + details; returns the y just below the last line drawn. */
+  function drawHeaderText(x: number, align: 'left' | 'center' | 'right', topY: number, nameSize: number, detailSize: number, maxWidth: number): number {
+    let ty = topY;
+    pdf.setFontSize(nameSize);
     pdf.setTextColor(r, g, b);
     pdf.setFont('helvetica', 'bold');
-    const nameX = hc.logo_position === 'center' ? pageWidth / 2 : hc.logo_position === 'right' ? pageWidth - margin : margin;
-    const align = hc.logo_position === 'center' ? 'center' : hc.logo_position === 'right' ? 'right' : 'left';
-    pdf.text(companyName, nameX, y, { align });
-    y += 7;
-
-    pdf.setFontSize(8);
-    pdf.setTextColor(120, 120, 120);
-    pdf.setFont('helvetica', 'normal');
-    const details: string[] = [];
-    if (hc.show_address && companyProfile?.address) {
-      details.push(`${companyProfile.address}${companyProfile.suburb ? `, ${companyProfile.suburb}` : ''} ${companyProfile.state || ''} ${companyProfile.postcode || ''}`);
+    const nameLh = nameSize * 0.42;
+    for (const nl of pdf.splitTextToSize(companyName, maxWidth) as string[]) {
+      pdf.text(nl, x, ty, { align });
+      ty += nameLh;
     }
-    const contactParts: string[] = [];
-    if (hc.show_phone && companyProfile?.phone) contactParts.push(`Ph: ${companyProfile.phone}`);
-    if (hc.show_email && companyProfile?.email) contactParts.push(companyProfile.email);
-    if (hc.show_website && companyProfile?.website) contactParts.push(companyProfile.website);
-    if (hc.show_abn && companyProfile?.abn) contactParts.push(`ABN: ${companyProfile.abn}`);
-    if (contactParts.length) details.push(contactParts.join('  |  '));
-    details.forEach((line) => {
-      pdf.text(line, margin, y);
-      y += 4;
-    });
+    ty += 1;
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(detailSize);
+    pdf.setTextColor(120, 120, 120);
+    for (const detail of [addressLine, contactLine]) {
+      if (!detail) continue;
+      for (const dl of pdf.splitTextToSize(detail, maxWidth) as string[]) {
+        pdf.text(dl, x, ty, { align });
+        ty += 4;
+      }
+    }
+    return ty;
+  }
+
+  // Logo — a failure here (remote URL blocked by CORS, unsupported format…)
+  // must only cost the image, never the company name and details.
+  let logoDrawn = false;
+  let logoWidth = 0;
+  let logoHeight = 0;
+  if (companyProfile?.logoUrl) {
+    try {
+      const imgDims = await getImageDimensions(companyProfile.logoUrl);
+      logoHeight = Math.min((hc.logo_size || 60) * 0.4, 25);
+      logoWidth = imgDims && imgDims.height > 0 ? logoHeight * (imgDims.width / imgDims.height) : logoHeight;
+      // Cap the width so a wide wordmark cannot push the text off the page.
+      const maxLogoWidth = position === 'center' ? contentWidth * 0.6 : contentWidth * 0.4;
+      if (logoWidth > maxLogoWidth) {
+        logoHeight *= maxLogoWidth / logoWidth;
+        logoWidth = maxLogoWidth;
+      }
+      const logoX = position === 'right' ? pageWidth - margin - logoWidth
+        : position === 'center' ? (pageWidth - logoWidth) / 2
+        : margin;
+      pdf.addImage(companyProfile.logoUrl, detectImageFormat(companyProfile.logoUrl), logoX, y, logoWidth, logoHeight);
+      logoDrawn = true;
+    } catch (e) {
+      console.warn('[pdf-export] logo could not be added — header text only', e);
+    }
+  }
+
+  if (logoDrawn) {
+    const nameSize = Math.min(hc.company_name_size || 18, 14);
+    if (position === 'center') {
+      // Stack the text BELOW a centred logo (it used to print on top of it).
+      const textBottom = drawHeaderText(pageWidth / 2, 'center', y + logoHeight + 6, nameSize, 7.5, contentWidth);
+      y = textBottom + 1;
+    } else {
+      const textX = position === 'right' ? pageWidth - margin - logoWidth - 4 : margin + logoWidth + 4;
+      const textBottom = drawHeaderText(textX, position, y + 6, nameSize, 7.5, contentWidth - logoWidth - 4);
+      y = Math.max(y + logoHeight + 6, textBottom + 2);
+    }
+  } else {
+    const nameX = position === 'center' ? pageWidth / 2 : position === 'right' ? pageWidth - margin : margin;
+    y = drawHeaderText(nameX, position, y, hc.company_name_size || 18, 8, contentWidth);
   }
 
   // Separator
@@ -370,12 +454,12 @@ export async function generatePdf(
   y += 6;
 
   // ── Content blocks ──
-  const blocks = parseMarkdownBlocks(doc.generatedContent);
+  const blocks = parseMarkdownBlocks(doc.generatedContent || '');
 
   function checkNewPage(needed: number) {
-    if (y + needed > pageHeight - footerBuffer) {
+    if (y + needed > pageBottom) {
       pdf.addPage();
-      y = 20;
+      y = pageTop;
     }
   }
 
@@ -438,11 +522,12 @@ export async function generatePdf(
         pdf.setFontSize(10);
         pdf.setTextColor(40, 40, 40);
         pdf.setFont('helvetica', 'normal');
-        const bulletIndent = margin + 6;
-        const bulletTextWidth = contentWidth - 10;
+        const nest = (block.level ?? 0) * 6;
+        const bulletIndent = margin + 6 + nest;
+        const bulletTextWidth = contentWidth - 10 - nest;
         const bLines = pdf.splitTextToSize(block.text, bulletTextWidth);
-        // Draw bullet character
-        pdf.text('•', margin + 2, y);
+        // Draw bullet character (a dash for nested levels)
+        pdf.text((block.level ?? 0) > 0 ? '-' : '•', margin + 2 + nest, y);
         for (let i = 0; i < bLines.length; i++) {
           checkNewPage(5);
           pdf.text(bLines[i], bulletIndent, y);
@@ -457,10 +542,12 @@ export async function generatePdf(
         pdf.setFontSize(10);
         pdf.setTextColor(40, 40, 40);
         pdf.setFont('helvetica', 'normal');
-        const numIndent = margin + 8;
-        const numTextWidth = contentWidth - 12;
+        const nest = (block.level ?? 0) * 6;
+        const label = `${block.number}.`;
+        const numIndent = margin + nest + Math.max(8, pdf.getTextWidth(label) + 3);
+        const numTextWidth = pageWidth - margin - numIndent - 2;
         const nLines = pdf.splitTextToSize(block.text, numTextWidth);
-        pdf.text(`${block.number}.`, margin + 1, y);
+        pdf.text(label, margin + 1 + nest, y);
         for (let i = 0; i < nLines.length; i++) {
           checkNewPage(5);
           pdf.text(nLines[i], numIndent, y);
@@ -476,22 +563,28 @@ export async function generatePdf(
           : (block.tableRows || []);
         if (allRows.length === 0) break;
 
-        const numCols = Math.max(...allRows.map(r => r.length));
+        const numCols = Math.max(1, ...allRows.map(row => row.length));
         const colWidth = contentWidth / numCols;
         const cellPadding = 2;
         const lineHeight = 4.5;
         const baseRowHeight = 7;
+        const rowTopOffset = 4.5;      // row box starts this far above the first baseline
+        const rowExtra = 2.5;          // box height beyond the text lines
+        // Lines of a row that fit when the first baseline sits at `atY`.
+        const linesThatFit = (atY: number) => Math.floor((pageBottom - (atY - rowTopOffset) - rowExtra) / lineHeight);
+        const maxLinesPerPage = linesThatFit(pageTop);
 
         // Check if full table fits, else at least ensure header + 1 row
         checkNewPage(baseRowHeight * Math.min(allRows.length, 3) + 4);
 
         for (let ri = 0; ri < allRows.length; ri++) {
           const row = allRows[ri];
-          const isHeader = block.tableHeader && ri === 0;
+          const isHeader = !!block.tableHeader && ri === 0;
 
-          // Wrap every cell and size the row to the tallest cell — long cells
-          // (risk registers, control plans) previously truncated to one line.
+          // Wrap every cell and size the row to the tallest cell. Measure in the
+          // font the row is DRAWN in — bold header text is wider than normal.
           pdf.setFontSize(9);
+          pdf.setFont('helvetica', isHeader ? 'bold' : 'normal');
           const maxCellWidth = colWidth - cellPadding * 2;
           const wrapped: string[][] = [];
           let maxLines = 1;
@@ -500,41 +593,57 @@ export async function generatePdf(
             wrapped.push(lines.length ? lines : ['']);
             if (lines.length > maxLines) maxLines = lines.length;
           }
-          const rowHeight = Math.max(baseRowHeight, maxLines * lineHeight + 2.5);
 
-          checkNewPage(rowHeight + 2);
-
-          // Draw row background for header
-          if (isHeader) {
-            pdf.setFillColor(r, g, b);
-            pdf.rect(margin, y - 4.5, contentWidth, rowHeight, 'F');
-            pdf.setTextColor(255, 255, 255);
-            pdf.setFont('helvetica', 'bold');
-          } else {
-            // Alternating row shading
-            if (ri % 2 === 0) {
-              pdf.setFillColor(245, 245, 245);
-              pdf.rect(margin, y - 4.5, contentWidth, rowHeight, 'F');
-            }
-            pdf.setTextColor(40, 40, 40);
-            pdf.setFont('helvetica', 'normal');
+          // Keep a row whole when it fits on one page; a row taller than a page
+          // is split across pages (it used to run through the footer and off
+          // the sheet).
+          if (maxLines <= maxLinesPerPage) {
+            if (linesThatFit(y) < maxLines) { pdf.addPage(); y = pageTop; }
+          } else if (linesThatFit(y) < 3) {
+            pdf.addPage();
+            y = pageTop;
           }
 
-          pdf.setFontSize(9);
+          let offset = 0;
+          while (offset < maxLines) {
+            let fit = linesThatFit(y);
+            if (fit < 1) { pdf.addPage(); y = pageTop; fit = linesThatFit(y); }
+            const count = Math.max(1, Math.min(fit, maxLines - offset));
+            const segHeight = Math.max(baseRowHeight, count * lineHeight + rowExtra);
 
-          // Draw cell borders + all wrapped lines
-          pdf.setDrawColor(200, 200, 200);
-          pdf.setLineWidth(0.2);
-          for (let ci = 0; ci < numCols; ci++) {
-            const cellX = margin + ci * colWidth;
-            pdf.rect(cellX, y - 4.5, colWidth, rowHeight);
-            const lines = wrapped[ci];
-            for (let li = 0; li < lines.length; li++) {
-              pdf.text(lines[li], cellX + cellPadding, y + li * lineHeight);
+            // Row background
+            if (isHeader) {
+              pdf.setFillColor(r, g, b);
+              pdf.rect(margin, y - rowTopOffset, contentWidth, segHeight, 'F');
+              pdf.setTextColor(255, 255, 255);
+              pdf.setFont('helvetica', 'bold');
+            } else {
+              // Alternating row shading
+              if (ri % 2 === 0) {
+                pdf.setFillColor(245, 245, 245);
+                pdf.rect(margin, y - rowTopOffset, contentWidth, segHeight, 'F');
+              }
+              pdf.setTextColor(40, 40, 40);
+              pdf.setFont('helvetica', 'normal');
             }
-          }
+            pdf.setFontSize(9);
 
-          y += rowHeight;
+            // Cell borders + this segment's lines
+            pdf.setDrawColor(200, 200, 200);
+            pdf.setLineWidth(0.2);
+            for (let ci = 0; ci < numCols; ci++) {
+              const cellX = margin + ci * colWidth;
+              pdf.rect(cellX, y - rowTopOffset, colWidth, segHeight);
+              const lines = wrapped[ci];
+              for (let li = 0; li < count && offset + li < lines.length; li++) {
+                pdf.text(lines[offset + li], cellX + cellPadding, y + li * lineHeight);
+              }
+            }
+
+            y += segHeight;
+            offset += count;
+            if (offset < maxLines) { pdf.addPage(); y = pageTop; }
+          }
         }
 
         y += 4;
@@ -545,22 +654,46 @@ export async function generatePdf(
         checkNewPage(8);
         const bqIndent = margin + 5;
         const bqWidth = contentWidth - 10;
-        pdf.setFillColor(245, 245, 245);
-        pdf.setDrawColor(r, g, b);
-        pdf.setLineWidth(1.5);
         pdf.setFontSize(10);
         pdf.setFont('helvetica', 'italic');
-        pdf.setTextColor(80, 80, 80);
-        const bqLines = pdf.splitTextToSize(block.text, bqWidth);
-        const bqHeight = bqLines.length * 5 + 4;
-        pdf.rect(margin, y - 4, contentWidth, bqHeight, 'F');
-        pdf.line(margin, y - 4, margin, y - 4 + bqHeight);
-        for (const bl of bqLines) {
-          checkNewPage(5);
-          pdf.text(bl, bqIndent, y);
-          y += 5;
+        const bqLines = pdf.splitTextToSize(block.text, bqWidth) as string[];
+        // Draw the shaded box per page segment — a single full-height box used
+        // to bleed through the footer when the quote crossed a page.
+        let offset = 0;
+        while (offset < bqLines.length) {
+          let fit = Math.floor((pageBottom - (y - 4) - 4) / 5);
+          if (fit < 1) { pdf.addPage(); y = pageTop; fit = Math.floor((pageBottom - (y - 4) - 4) / 5); }
+          const count = Math.max(1, Math.min(fit, bqLines.length - offset));
+          const segHeight = count * 5 + 4;
+          pdf.setFillColor(245, 245, 245);
+          pdf.rect(margin, y - 4, contentWidth, segHeight, 'F');
+          pdf.setDrawColor(r, g, b);
+          pdf.setLineWidth(1.5);
+          pdf.line(margin, y - 4, margin, y - 4 + segHeight);
+          pdf.setFontSize(10);
+          pdf.setFont('helvetica', 'italic');
+          pdf.setTextColor(80, 80, 80);
+          for (let li = 0; li < count; li++) {
+            pdf.text(bqLines[offset + li], bqIndent, y);
+            y += 5;
+          }
+          offset += count;
+          if (offset < bqLines.length) { pdf.addPage(); y = pageTop; }
         }
         y += 4;
+        break;
+      }
+
+      case 'code': {
+        pdf.setFontSize(8.5);
+        pdf.setTextColor(40, 40, 40);
+        pdf.setFont('courier', 'normal');
+        const cLines = pdf.splitTextToSize(block.text || ' ', contentWidth - 4) as string[];
+        for (const cl of cLines) {
+          checkNewPage(4.2);
+          pdf.text(cl, margin + 2, y);
+          y += 4.2;
+        }
         break;
       }
 
@@ -581,7 +714,10 @@ export async function generatePdf(
   }
 
   // ── Signature block ──
-  const sigHeight = 52;
+  // 8 (gap) + 10 + 5 (label) + 22 (signature) + 1 + 5 + 4.5 + 4.5 + 4.5 = 64.5 mm,
+  // plus a little air above the footer. Was 52, so the dates could print on top
+  // of / below the footer.
+  const sigHeight = 68;
   checkNewPage(sigHeight);
   y += 8;
 
@@ -610,7 +746,8 @@ export async function generatePdf(
   const sigImgHeight = 22;
   if (companyProfile?.signatureDataUrl) {
     try {
-      pdf.addImage(companyProfile.signatureDataUrl, 'PNG', margin, y, sigImgWidth, sigImgHeight);
+      const sigFormat = companyProfile.signatureDataUrl.startsWith('data:image/jp') ? 'JPEG' : 'PNG';
+      pdf.addImage(companyProfile.signatureDataUrl, sigFormat, margin, y, sigImgWidth, sigImgHeight);
     } catch {
       // fallback to styled text if image fails
       pdf.setFontSize(20);
@@ -661,7 +798,13 @@ export async function generatePdf(
   return pdf;
 }
 
+/** File-name-safe clause: "4.1 / 4.2" → "4.1-4.2" (a slash made a folder in ZIPs
+ *  and an invalid download name). */
+export function safeClauseForFilename(clause: string): string {
+  return (clause || '').trim().replace(/\s*\/\s*/g, '-').replace(/[^0-9A-Za-z.\-]+/g, '_');
+}
+
 export function savePdf(pdf: jsPDF, title: string, clause: string) {
-  const safeName = title.replace(/[^a-zA-Z0-9 ]/g, '').replace(/\s+/g, '_');
-  pdf.save(`${safeName}_Clause_${clause}.pdf`);
+  const safeName = title.replace(/[^a-zA-Z0-9 ]/g, '').trim().replace(/\s+/g, '_');
+  pdf.save(`${safeName}_Clause_${safeClauseForFilename(clause)}.pdf`);
 }

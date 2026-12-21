@@ -14,24 +14,52 @@ Deno.serve(async (req) => {
   if (!auth.ok) return auth.response;
 
   try {
-    const { documentTitle, clause, messages, companyProfile } = await req.json();
+    const { documentTitle, clause, messages, companyProfile, answers } = await req.json();
 
     const apiKey = Deno.env.get('ANTHROPIC_API_KEY')!;
     const client = new Anthropic({ apiKey });
 
-    // Extract only user answers paired with the preceding assistant question
-    const pairs: { question: string; answer: string }[] = [];
-    let lastQuestion = '';
-    for (const m of messages as { role: string; content: string }[]) {
-      if (m.role === 'assistant') {
-        lastQuestion = m.content.replace(/^.*?\*\*(.+?)\*\*.*$/s, '$1').trim();
-      } else if (m.role === 'user' && lastQuestion) {
-        pairs.push({ question: lastQuestion, answer: m.content });
-        lastQuestion = '';
+    // Build question → latest answer pairs.
+    // Preferred: a structured `answers: [{ question, answer }]` array from the client.
+    // Fallback: derive them from the chat transcript. Status messages ("Still needs
+    // improvement", "Action Item Created", …) are not questions — an answer that
+    // follows one is a re-answer to the question still open, and it REPLACES the
+    // earlier answer instead of being filed under the status text.
+    const STATUS_LABEL = /^(re-answering action item|action item created:?|action item resolved!?|answer updated!?|still needs improvement:?|create document)$/i;
+    const latest = new Map<string, string>();
+    if (Array.isArray(answers) && answers.length > 0) {
+      for (const a of answers as { question?: unknown; answer?: unknown }[]) {
+        const q = typeof a?.question === 'string' ? a.question.trim() : '';
+        const ans = typeof a?.answer === 'string' ? a.answer.trim() : '';
+        if (q && ans) latest.set(q, ans);
+      }
+    } else {
+      let currentQuestion = '';
+      let lastRole = '';
+      for (const m of (Array.isArray(messages) ? messages : []) as { role: string; content: string }[]) {
+        const content = String(m?.content ?? '');
+        if (m.role === 'assistant') {
+          const bolds = [...content.matchAll(/\*\*(.+?)\*\*/gs)].map((x) => x[1].trim());
+          const isStatus = bolds.some((b) => STATUS_LABEL.test(b));
+          const candidates = bolds.filter((b) => !STATUS_LABEL.test(b) && b !== String(documentTitle ?? '').trim());
+          if (/\*\*CREATE DOCUMENT\*\*/i.test(content)) {
+            currentQuestion = '';
+          } else if (candidates.length > 0 && (!isStatus || /re-answering action item/i.test(content))) {
+            // A real question (the last bold segment — the greeting bolds the title first).
+            currentQuestion = candidates[candidates.length - 1];
+          }
+          // Pure status message: keep the question that is still open.
+        } else if (m.role === 'user' && currentQuestion) {
+          const prev = latest.get(currentQuestion);
+          // Consecutive user messages (e.g. a file upload then a typed answer) belong
+          // together; an answer given after an assistant reply supersedes the old one.
+          latest.set(currentQuestion, prev && lastRole === 'user' ? `${prev}\n${content}` : content);
+        }
+        lastRole = m.role;
       }
     }
-    const contextFacts = pairs
-      .map((p) => `- ${p.question}: ${p.answer}`)
+    const contextFacts = [...latest.entries()]
+      .map(([question, answer]) => `- ${question}: ${answer}`)
       .join('\n');
 
     const company = companyProfile || {};
@@ -99,23 +127,48 @@ Write the full document now. Do not include any preamble or explanation — outp
 
     const stream = await client.messages.create({
       model: await resolveModel(apiKey, 'opus'),
-      max_tokens: 8000,
+      max_tokens: 16000,
       stream: true,
       messages: [{ role: 'user', content: prompt }],
     });
 
+    // SSE contract:
+    //   data: {"text":"…"}                              — content delta (repeated)
+    //   data: {"done":true,"stop_reason":"end_turn"}    — clean finish, followed by
+    //   data: [DONE]                                    — sent ONLY after a clean finish
+    //   data: {"error":"…","stop_reason":"max_tokens"?} — failure/truncation; no [DONE] follows
+    // A stream that ends without [DONE] must be treated by the client as incomplete.
     const encoder = new TextEncoder();
+    const send = (controller: ReadableStreamDefaultController, payload: unknown) =>
+      controller.enqueue(encoder.encode(`data: ${typeof payload === 'string' ? payload : JSON.stringify(payload)}\n\n`));
     const readable = new ReadableStream({
       async start(controller) {
+        let stopReason: string | null = null;
+        let sawText = false;
         try {
           for await (const event of stream) {
             if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ text: event.delta.text })}\n\n`));
+              sawText = true;
+              send(controller, { text: event.delta.text });
+            } else if (event.type === 'message_delta' && event.delta.stop_reason) {
+              stopReason = event.delta.stop_reason;
             }
           }
-          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          if (stopReason === 'max_tokens') {
+            send(controller, { error: 'The document was cut off before it finished. Please try again.', stop_reason: stopReason });
+          } else if (!sawText || (stopReason !== 'end_turn' && stopReason !== 'stop_sequence')) {
+            send(controller, { error: 'Document generation did not complete. Please try again.', stop_reason: stopReason });
+          } else {
+            send(controller, { done: true, stop_reason: stopReason });
+            send(controller, '[DONE]');
+          }
+        } catch (e) {
+          console.error('[generate-document] stream failed:', (e as Error)?.message);
+          try {
+            send(controller, { error: `Document generation failed part-way: ${(e as Error)?.message || 'unknown error'}` });
+          } catch { /* client already gone */ }
         } finally {
-          controller.close();
+          try { controller.close(); } catch { /* already closed */ }
         }
       },
     });

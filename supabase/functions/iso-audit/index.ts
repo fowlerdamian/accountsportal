@@ -1,4 +1,6 @@
+import Anthropic from 'npm:@anthropic-ai/sdk';
 import { requireStaff } from '../_shared/auth.ts';
+import { resolveModel } from '../_shared/model.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -23,39 +25,80 @@ interface DocumentInput {
   messages: Array<{ role: string; content: string }>;
   requiredEvidence: EvidenceItem[];
   renderedImage?: RenderedImage | null;
+  /** Page-sized slices, top to bottom. Preferred over renderedImage when present. */
+  renderedImages?: RenderedImage[] | null;
 }
 
-const GEMINI_MODEL = 'gemini-2.5-pro';
+class AuditModelError extends Error {}
 
-async function callGemini(
-  apiKey: string,
-  systemInstruction: string,
+const AUDIT_SYSTEM = `You are a senior ISO 9001:2015 lead auditor preparing an organisation for third-party certification. Your role is to conduct a thorough, honest gap analysis — finding real non-conformances and observations while recognising genuinely compliant content. You are rigorous and precise. You do not invent problems, but you do not miss real ones either. Your findings must be specific and actionable.`;
+
+// One audit call. Returns the parsed findings array, or throws AuditModelError —
+// an empty, truncated, refused or unparseable reply is NEVER treated as "no findings".
+async function auditWithClaude(
+  client: Anthropic,
+  model: string,
   userPrompt: string,
-  image?: RenderedImage | null,
-): Promise<string> {
-  const parts: any[] = [{ text: userPrompt }];
-  // Attach the rendered document image so Gemini can visually inspect formatting.
-  if (image?.data) {
-    parts.push({ inline_data: { mime_type: image.mime || 'image/jpeg', data: image.data } });
-  }
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: 'user', parts }],
-        generationConfig: { maxOutputTokens: 8192, temperature: 0 },
-      }),
+  images: RenderedImage[],
+  docTitle: string,
+): Promise<any[]> {
+  const run = async (withImage: boolean) => {
+    const content: any[] = [];
+    // Attach the rendered document (page slices, in order) so the auditor can
+    // visually inspect formatting.
+    if (withImage) {
+      for (const image of images) {
+        content.push({
+          type: 'image',
+          source: { type: 'base64', media_type: image.mime || 'image/jpeg', data: image.data },
+        });
+      }
     }
-  );
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`Gemini API error ${res.status}: ${err}`);
+    content.push({ type: 'text', text: userPrompt });
+    return await client.messages
+      .stream({ model, max_tokens: 16000, system: AUDIT_SYSTEM, messages: [{ role: 'user', content }] })
+      .finalMessage();
+  };
+
+  let message;
+  try {
+    message = await run(true);
+  } catch (e: any) {
+    // An over-sized / unsupported preview image must not sink the audit — retry text-only.
+    if (images.length > 0 && e?.status === 400) {
+      console.warn(`[iso-audit] image rejected for "${docTitle}" (${e?.message}) — retrying text-only`);
+      message = await run(false);
+    } else {
+      throw e;
+    }
   }
-  const data = await res.json();
-  return data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+
+  const text = message.content
+    .filter((b: any) => b.type === 'text')
+    .map((b: any) => b.text)
+    .join('')
+    .trim();
+
+  if (message.stop_reason === 'max_tokens') {
+    throw new AuditModelError(`The audit of "${docTitle}" was cut off before it finished. Please run the audit again.`);
+  }
+  if (message.stop_reason === 'refusal' || !text) {
+    throw new AuditModelError(`The auditor returned no result for "${docTitle}". Please run the audit again.`);
+  }
+  const jsonMatch = text.match(/\[[\s\S]*\]/);
+  if (!jsonMatch) {
+    throw new AuditModelError(`The auditor's reply for "${docTitle}" could not be read. Please run the audit again.`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonMatch[0]);
+  } catch {
+    throw new AuditModelError(`The auditor's reply for "${docTitle}" was malformed. Please run the audit again.`);
+  }
+  if (!Array.isArray(parsed)) {
+    throw new AuditModelError(`The auditor's reply for "${docTitle}" was malformed. Please run the audit again.`);
+  }
+  return parsed.filter((r) => r && typeof r === 'object');
 }
 
 // Deterministic scan for content that would render visibly broken. Conservative —
@@ -90,10 +133,19 @@ Deno.serve(async (req) => {
   try {
     const { documents, allDocTitles = [] }: { documents: DocumentInput[]; allDocTitles: string[] } = await req.json();
 
-    const apiKey = Deno.env.get('GEMINI_API_KEY') ?? '';
-    if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
+    if (!Array.isArray(documents) || documents.length === 0) {
+      return new Response(JSON.stringify({ error: 'documents is required' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
 
-    const results = [];
+    const apiKey = Deno.env.get('ANTHROPIC_API_KEY') ?? '';
+    if (!apiKey) throw new Error('ANTHROPIC_API_KEY not configured');
+    const client = new Anthropic({ apiKey });
+    const model = await resolveModel(apiKey, 'opus');
+
+    const results: any[] = [];
 
     for (const doc of documents) {
       const evidence = doc.requiredEvidence || [];
@@ -106,6 +158,11 @@ Deno.serve(async (req) => {
       const docTitlesContext = allDocTitles.length > 0
         ? `\nEXISTING QMS DOCUMENTS:\n${allDocTitles.map((t) => `- ${t}`).join('\n')}`
         : '';
+
+      const usable = (i: RenderedImage | null | undefined): i is RenderedImage => !!i && typeof i.data === 'string' && i.data.length > 100;
+      const images: RenderedImage[] = Array.isArray(doc.renderedImages) && doc.renderedImages.some(usable)
+        ? doc.renderedImages.filter(usable).slice(0, 10)
+        : (usable(doc.renderedImage) ? [doc.renderedImage] : []);
 
       const prompt = `Review this document against ISO 9001:2015 clause ${doc.clause} requirements.
 
@@ -159,8 +216,8 @@ FORMATTING & RENDERING — how the document would look when rendered (fail if it
 - Text-encoding artifacts / mojibake (e.g. Â, â€™, ï»¿, ï¿½)
 - Broken links or images (empty () or [], missing URLs)
 Quote the exact broken snippet in the finding text.
-${doc.renderedImage ? `
-MANDATORY VISUAL INSPECTION — an IMAGE of the RENDERED document is attached. You MUST examine it carefully and base all rendering judgements ONLY on the image. The raw DOCUMENT CONTENT above can look fine as source text while the rendered result is broken — so do NOT conclude the formatting is fine just because the source text reads cleanly; look at the picture.
+${images.length > 0 ? `
+MANDATORY VISUAL INSPECTION — ${images.length > 1 ? `${images.length} IMAGES of the RENDERED document are attached, in order from top to bottom (a page break between images is not a defect)` : 'an IMAGE of the RENDERED document is attached'}. You MUST examine ${images.length > 1 ? 'them' : 'it'} carefully and base all rendering judgements ONLY on the image. The raw DOCUMENT CONTENT above can look fine as source text while the rendered result is broken — so do NOT conclude the formatting is fine just because the source text reads cleanly; look at the picture.
 Report a "fail" finding for EVERY visual defect visible in the image, including:
 - literal HTML tags or entities shown as text (e.g. <div>, </p>, &nbsp;, &lt;)
 - tables that did not render as a table, or whose rows/columns are misaligned, merged, or split
@@ -184,24 +241,18 @@ Respond ONLY with a JSON array. No preamble, no explanation, no markdown fences:
   }
 ]`;
 
-      const text = await callGemini(
-        apiKey,
-        `You are a senior ISO 9001:2015 lead auditor preparing an organisation for third-party certification. Your role is to conduct a thorough, honest gap analysis — finding real non-conformances and observations while recognising genuinely compliant content. You are rigorous and precise. You do not invent problems, but you do not miss real ones either. Your findings must be specific and actionable.`,
-        prompt,
-        doc.renderedImage
-      );
-
-      const jsonMatch = text.match(/\[[\s\S]*\]/);
-      if (jsonMatch) {
-        const docResults = JSON.parse(jsonMatch[0]);
-        for (const r of docResults) {
-          r.documentTitle = doc.title;
-          // Normalise status aliases
-          if (r.status === 'minor') r.status = 'observation';
-          if (r.status === 'major') r.status = 'fail';
-          if (!['observation', 'fail'].includes(r.status)) r.status = 'observation';
-          results.push(r);
-        }
+      const docResults = await auditWithClaude(client, model, prompt, images, doc.title);
+      for (const r of docResults) {
+        r.documentId = doc.id; // never trust the model to echo the id back correctly
+        r.documentTitle = doc.title;
+        if (!r.clause) r.clause = doc.clause;
+        // Normalise status aliases
+        if (r.status === 'minor') r.status = 'observation';
+        if (r.status === 'major') r.status = 'fail';
+        if (!['observation', 'fail'].includes(r.status)) r.status = 'observation';
+        if (typeof r.finding !== 'string' || !r.finding.trim()) continue;
+        if (typeof r.recommendation !== 'string') r.recommendation = '';
+        results.push(r);
       }
 
       // Hard-inject fails for missing evidence
@@ -244,8 +295,9 @@ Respond ONLY with a JSON array. No preamble, no explanation, no markdown fences:
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
   } catch (err: any) {
-    return new Response(JSON.stringify({ error: err.message }), {
-      status: 500,
+    console.error('[iso-audit] failed:', err?.message);
+    return new Response(JSON.stringify({ error: err?.message || 'Audit failed' }), {
+      status: err instanceof AuditModelError ? 502 : 500,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
   }

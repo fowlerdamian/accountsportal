@@ -82,10 +82,22 @@ Deno.serve(async (req) => {
 
     if (pageImages?.length) {
       // Vision mode: pre-rendered JPEG page images (avoids large PDF body)
-      const imageBlocks = pageImages.slice(0, 40).map((b64: string) => ({
-        type: "image",
-        source: { type: "base64", media_type: "image/jpeg", data: b64 },
-      }));
+      // Entries may be a bare base64 string or { data, mime } — normalise both.
+      const imageBlocks = pageImages.slice(0, 40)
+        .map((p: any) => {
+          const raw = typeof p === "string" ? p : String(p?.data ?? "");
+          const m = raw.match(/^data:([^;,]+);base64,(.*)$/s);
+          const data = m ? m[2] : raw;
+          const media_type = m?.[1] || (typeof p === "object" && p?.mime) || "image/jpeg";
+          return data ? { type: "image", source: { type: "base64", media_type, data } } : null;
+        })
+        .filter(Boolean);
+      if (imageBlocks.length === 0) {
+        return new Response(
+          JSON.stringify({ error: "pageImages contained no usable image data" }),
+          { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
       messages.push({
         role: "user",
         content: [
@@ -145,7 +157,17 @@ Deno.serve(async (req) => {
     }
 
     const claudeData = await claudeRes.json();
-    const responseText = claudeData.content?.[0]?.text ?? "";
+    const responseText = (claudeData.content ?? [])
+      .filter((b: any) => b?.type === "text")
+      .map((b: any) => b.text)
+      .join("");
+
+    if (claudeData.stop_reason === "max_tokens") {
+      return new Response(
+        JSON.stringify({ error: "This document is too long to extract in one pass — the result was cut off. Split the PDF into smaller parts and try again." }),
+        { status: 422, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
 
     const jsonMatch = responseText.match(/\{[\s\S]*\}/);
     if (!jsonMatch) {
@@ -155,7 +177,15 @@ Deno.serve(async (req) => {
       );
     }
 
-    const parsed = JSON.parse(jsonMatch[0]);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(jsonMatch[0]);
+    } catch {
+      return new Response(
+        JSON.stringify({ error: "Could not read the extraction result (malformed JSON from the model). Please try again.", raw: responseText.substring(0, 500) }),
+        { status: 422, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
     return new Response(
       JSON.stringify(parsed),
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }

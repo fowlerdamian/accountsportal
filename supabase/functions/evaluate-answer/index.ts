@@ -21,7 +21,7 @@ Deno.serve(async (req) => {
 
     const message = await client.messages.create({
       model: await resolveModel(apiKey, 'haiku'),
-      max_tokens: 300,
+      max_tokens: 700,
       messages: [{
         role: 'user',
         content: `You are an ISO 9001:2015 compliance expert evaluating answers for a QMS document.
@@ -40,9 +40,32 @@ Respond with JSON only:
       }],
     });
 
-    const text = message.content[0].type === 'text' ? message.content[0].text : '';
+    const text = message.content
+      .filter((b) => b.type === 'text')
+      .map((b) => (b as { text: string }).text)
+      .join('');
+
+    // Never fail open: a truncated, refused or non-JSON reply is an error, not a pass.
+    const unusable = (why: string) =>
+      new Response(JSON.stringify({ error: `Could not evaluate the answer (${why}). Please try again.` }), {
+        status: 502,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+
+    if (message.stop_reason === 'max_tokens') return unusable('the evaluation was cut off');
     const jsonMatch = text.match(/\{[\s\S]*\}/);
-    const result = jsonMatch ? JSON.parse(jsonMatch[0]) : { satisfactory: true, feedback: '' };
+    if (!jsonMatch) return unusable('no verdict returned');
+    let parsed: { satisfactory?: unknown; feedback?: unknown };
+    try {
+      parsed = JSON.parse(jsonMatch[0]);
+    } catch {
+      return unusable('malformed verdict');
+    }
+    if (typeof parsed?.satisfactory !== 'boolean') return unusable('malformed verdict');
+    const result = {
+      satisfactory: parsed.satisfactory,
+      feedback: typeof parsed.feedback === 'string' ? parsed.feedback : '',
+    };
 
     return new Response(JSON.stringify(result), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },

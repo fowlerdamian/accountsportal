@@ -19,6 +19,49 @@ export interface RenderedImage {
  * Returns null if rendering fails (logged) — the audit then proceeds text-only.
  */
 export async function renderMarkdownToImage(markdown: string): Promise<RenderedImage | null> {
+  const canvas = await renderMarkdownToCanvas(markdown);
+  return canvas ? encodeWholeCanvas(canvas) : null;
+}
+
+const SLICE_HEIGHT = 1400;  // ~1.3 A4 pages at the 858 px render width — stays legible
+const MAX_SLICES = 10;
+
+/**
+ * Same render, returned as page-sized slices (top to bottom). One very tall image
+ * gets downscaled by the vision API until the text is unreadable, which made the
+ * auditor report "garbled" text that was fine. Documents longer than MAX_SLICES
+ * pages are scaled just enough to fit.
+ */
+export async function renderMarkdownToImages(markdown: string): Promise<RenderedImage[]> {
+  const canvas = await renderMarkdownToCanvas(markdown);
+  if (!canvas) return [];
+  try {
+    const scale = Math.min(1, (SLICE_HEIGHT * MAX_SLICES) / canvas.height);
+    const srcSlice = SLICE_HEIGHT / scale;
+    const out: RenderedImage[] = [];
+    for (let y = 0; y < canvas.height - 1 && out.length < MAX_SLICES; y += srcSlice) {
+      const h = Math.min(srcSlice, canvas.height - y);
+      const slice = document.createElement('canvas');
+      slice.width = Math.max(1, Math.round(canvas.width * scale));
+      slice.height = Math.max(1, Math.round(h * scale));
+      const ctx = slice.getContext('2d');
+      if (!ctx) break;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, slice.width, slice.height);
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(canvas, 0, y, canvas.width, h, 0, 0, slice.width, slice.height);
+      const data = slice.toDataURL('image/jpeg', 0.7).split(',')[1] || '';
+      if (data.length >= 100) out.push({ mime: 'image/jpeg', data });
+    }
+    console.log('[render-preview] captured', out.length, 'slice(s),', Math.round(out.reduce((n, i) => n + i.data.length, 0) / 1024) + 'KB');
+    return out;
+  } catch (e) {
+    console.error('[render-preview] slicing failed:', e);
+    return [];
+  }
+}
+
+async function renderMarkdownToCanvas(markdown: string): Promise<HTMLCanvasElement | null> {
   if (!markdown || typeof document === 'undefined') return null;
   let container: HTMLDivElement | null = null;
   try {
@@ -69,29 +112,42 @@ export async function renderMarkdownToImage(markdown: string): Promise<RenderedI
       return null;
     }
 
-    // Cap height so very long docs don't produce an oversized payload.
-    const maxH = 5000;
-    let out = canvas;
-    if (canvas.height > maxH) {
-      const cropped = document.createElement('canvas');
-      cropped.width = canvas.width;
-      cropped.height = maxH;
-      cropped.getContext('2d')?.drawImage(canvas, 0, 0);
-      out = cropped;
-    }
-
-    const dataUrl = out.toDataURL('image/jpeg', 0.72);
-    const data = dataUrl.split(',')[1] || '';
-    if (data.length < 100) {
-      console.error('[render-preview] image too small', data.length);
-      return null;
-    }
-    console.log('[render-preview] captured', out.width + 'x' + out.height, Math.round(data.length / 1024) + 'KB');
-    return { mime: 'image/jpeg', data };
-  } catch (e) {
+    return canvas;  } catch (e) {
     console.error('[render-preview] failed:', e);
     return null;
   } finally {
     if (container && container.parentNode) container.parentNode.removeChild(container);
+  }
+}
+
+// Whole document in one image, scaled to stay under the API's 8,000 px side limit.
+function encodeWholeCanvas(canvas: HTMLCanvasElement): RenderedImage | null {
+  try {
+    const maxH = 7800;
+    let out = canvas;
+    if (canvas.height > maxH) {
+      const scale = maxH / canvas.height;
+      const scaled = document.createElement('canvas');
+      scaled.width = Math.max(1, Math.round(canvas.width * scale));
+      scaled.height = maxH;
+      const ctx = scaled.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, scaled.width, scaled.height);
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, 0, 0, scaled.width, scaled.height);
+        out = scaled;
+      }
+    }
+    let dataUrl = out.toDataURL('image/jpeg', 0.72);
+    for (const q of [0.55, 0.4]) {
+      if (dataUrl.length <= 3_500_000) break;
+      dataUrl = out.toDataURL('image/jpeg', q);
+    }
+    const data = dataUrl.split(',')[1] || '';
+    return data.length < 100 ? null : { mime: 'image/jpeg', data };
+  } catch (e) {
+    console.error('[render-preview] encode failed:', e);
+    return null;
   }
 }

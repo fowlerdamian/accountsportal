@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import { auditSupabase } from '../client';
+import { EVIDENCE_BUCKET, evidenceKey, useCompanyDomain, validateEvidenceFile } from '../lib/evidence';
 import { useAuth } from '@guide/contexts/AuthContext';
 import { Upload, CheckCircle2, Loader2, FileText, AlertCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -23,6 +24,7 @@ interface DbDoc {
 
 export default function SupportingDocUploadTile({ documentId }: SupportingDocUploadTileProps) {
   const { user } = useAuth();
+  const companyDomain = useCompanyDomain();
   const [docs, setDocs] = useState<DbDoc[]>([]);
   const [uploading, setUploading] = useState<string | null>(null);
   const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
@@ -33,38 +35,35 @@ export default function SupportingDocUploadTile({ documentId }: SupportingDocUpl
   }, [documentId]);
 
   const loadStatus = async () => {
-    const { data } = await auditSupabase
-      .from('supporting_docs')
+    const { data, error } = await auditSupabase
+      .from('compliance_supporting_docs')
       .select('id, title, description, clause, file_name, file_path, file_size, status')
       .eq('document_id', documentId)
       .order('title');
+    if (error) { console.error('[Compliance] failed to load supporting docs', error.message); return; }
     setDocs(data || []);
   };
 
   const handleUpload = async (docId: string, file: File) => {
-    if (!user?.id) return;
+    if (!user?.id || !companyDomain) return;
     const doc = docs.find((d) => d.id === docId);
     if (!doc) return;
 
+    const invalid = validateEvidenceFile(file);
+    if (invalid) { toast.error(invalid); return; }
+
     setUploading(docId);
     try {
-      const filePath = `${user.id}/${documentId}/${docId}_${file.name}`;
+      // Unique key per upload — never overwrites the object being replaced.
+      const filePath = evidenceKey(companyDomain, documentId, docId, file.name);
 
-      // Upload FIRST, delete the old object only after the new one is safely
-      // stored — deleting first would destroy the only copy of the evidence
-      // if the upload then fails.
-      const { error: uploadError } = await auditSupabase.storage
-        .from('evidence')
-        .upload(filePath, file, { upsert: true });
+      const { error: uploadError } = await auditSupabase.storage.from(EVIDENCE_BUCKET).upload(filePath, file);
       if (uploadError) throw uploadError;
 
-      if (doc.file_path && doc.file_path !== filePath) {
-        // Best-effort cleanup of the superseded object; never fail the upload over it.
-        try { await auditSupabase.storage.from('evidence').remove([doc.file_path]); } catch {}
-      }
-
+      // Point the row at the new file BEFORE removing the old object. The other
+      // order left the row referencing a deleted file whenever the update failed.
       const { error } = await auditSupabase
-        .from('supporting_docs')
+        .from('compliance_supporting_docs')
         .update({
           file_name: file.name,
           file_path: filePath,
@@ -74,7 +73,15 @@ export default function SupportingDocUploadTile({ documentId }: SupportingDocUpl
           uploaded_at: new Date().toISOString(),
         })
         .eq('id', docId);
-      if (error) throw error;
+      if (error) {
+        await auditSupabase.storage.from(EVIDENCE_BUCKET).remove([filePath]);
+        throw error;
+      }
+
+      if (doc.file_path && doc.file_path !== filePath) {
+        const { error: rmError } = await auditSupabase.storage.from(EVIDENCE_BUCKET).remove([doc.file_path]);
+        if (rmError) console.warn('[Compliance] could not remove superseded evidence file', rmError.message);
+      }
 
       toast.success(`${file.name} uploaded`);
       await loadStatus();
@@ -84,7 +91,6 @@ export default function SupportingDocUploadTile({ documentId }: SupportingDocUpl
       setUploading(null);
     }
   };
-
   if (docs.length === 0) return null;
 
   const uploadedCount = docs.filter((d) => d.status === 'uploaded').length;

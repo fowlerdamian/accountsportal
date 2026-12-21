@@ -33,13 +33,25 @@ function normalizeForCompare(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
-function detectClauseFromText(text: string): string | null {
-  const m = text.match(/Clause[\s:]+([\d.]+(?:\s*\/\s*[\d.]+)?)/i)
-         ?? text.match(/^\s*([\d]+\.[\d]+(?:\s*\/\s*[\d]+\.[\d]+)?)\s+/m);
-  return m ? m[1].trim() : null;
+const normClause = (c: string) => c.replace(/\s+/g, '').replace(/[-_]/g, '/').toLowerCase();
+
+// The clause a PDF is ABOUT, strongest evidence first. The first "Clause N"
+// anywhere in the body is often a cross-reference to a different document, so it
+// is only a hint (see matchDoc) and never an automatic match on its own.
+function detectClauseFromText(text: string): { clause: string | null; strong: boolean } {
+  // Footer written by pdf-export on every page: "Document: <title>  |  Clause <n>"
+  const footer = text.match(/Document:\s*.+?\|\s*Clause\s+([\d.]+(?:\s*[\/-]\s*[\d.]+)?)/i);
+  if (footer) return { clause: footer[1].trim(), strong: true };
+  // Title line at the top of the export: "<clause>  <title>"
+  const head = text.split('\n').slice(0, 15).join('\n').match(/^\s*(\d+\.\d+(?:\s*\/\s*\d+\.\d+)?)\s+\S/m);
+  if (head) return { clause: head[1].trim(), strong: true };
+  const body = text.match(/Clause[\s:]+([\d.]+(?:\s*\/\s*[\d.]+)?)/i);
+  return { clause: body ? body[1].replace(/\.$/, '').trim() : null, strong: false };
 }
 
 function detectTitleFromText(text: string): string | null {
+  const footer = text.match(/Document:\s*(.+?)\s*\|\s*Clause/i);
+  if (footer && footer[1].trim().length >= 4 && !footer[1].includes('\u2026')) return footer[1].trim();
   // First non-empty line that isn't a table separator/document metadata
   for (const raw of text.split('\n').slice(0, 30)) {
     const line = raw.trim();
@@ -49,44 +61,48 @@ function detectTitleFromText(text: string): string | null {
     if (/^clause/i.test(line)) continue;
     if (/^version/i.test(line)) continue;
     if (line.length < 4 || line.length > 80) continue;
-    return line.replace(/^#+\s*/, '');
+    return line.replace(/^#+\s*/, '').replace(/^\d+\.\d+(?:\s*\/\s*\d+\.\d+)?\s+/, '');
   }
   return null;
 }
 
-function matchDoc(title: string | null, clause: string | null, fileName: string): string | null {
-  // Try filename pattern from FileManager: "<Safe_Name>_Clause_<n>.pdf"
+const titleAgrees = (docTitle: string, candidate: string | null) => {
+  if (!candidate) return false;
+  const a = normalizeForCompare(docTitle), b = normalizeForCompare(candidate);
+  return !!a && !!b && (a === b || a.includes(b) || b.includes(a));
+};
+
+function matchDoc(title: string | null, clause: string | null, clauseIsStrong: boolean, fileName: string, text: string): string | null {
+  // Filename pattern from the app's own exports: "<Safe_Name>_Clause_<n>.pdf"
   const fnMatch = fileName.replace(/\.pdf$/i, '').match(/^(.+?)_Clause_(.+)$/i);
   const fnTitle = fnMatch?.[1]?.replace(/_/g, ' ').trim() ?? null;
   const fnClause = fnMatch?.[2]?.replace(/_/g, ' ').trim() ?? null;
+  const textNorm = normalizeForCompare(text.slice(0, 6000));
+  // The export strips punctuation from the title in the filename, so compare
+  // on the same basis.
+  const fnAgrees = (docTitle: string) => !!fnTitle && normalizeForCompare(docTitle.replace(/[^a-zA-Z0-9 ]/g, '')) === normalizeForCompare(fnTitle);
+  // "Title agreement": the document's title is confirmed by the filename, the
+  // detected title, or appears in the opening text of the PDF.
+  const agrees = (docTitle: string) => fnAgrees(docTitle) || titleAgrees(docTitle, title) || textNorm.includes(normalizeForCompare(docTitle));
 
-  const candidateTitle = title ?? fnTitle ?? '';
-  const candidateClause = clause ?? fnClause ?? '';
+  const byClauseOf = (c: string | null) => (c ? ISO_DOCUMENTS.filter(d => normClause(d.clause) === normClause(c)) : []);
 
-  // Clause match wins; tie-break by title similarity.
-  const clauseNorm = candidateClause.replace(/\s+/g, '').toLowerCase();
-  const titleNorm = normalizeForCompare(candidateTitle);
-
-  const byClause = ISO_DOCUMENTS.filter(d => d.clause.replace(/\s+/g, '').toLowerCase() === clauseNorm);
-  if (byClause.length === 1) return byClause[0].id;
-  if (byClause.length > 1 && titleNorm) {
-    const t = byClause.find(d => normalizeForCompare(d.title) === titleNorm)
-           ?? byClause.find(d => normalizeForCompare(d.title).includes(titleNorm) || titleNorm.includes(normalizeForCompare(d.title)));
-    if (t) return t.id;
+  // 1. Filename clause, 2. footer/title-line clause, 3. first body mention —
+  //    each only auto-matches when the title agrees. Otherwise the file is
+  //    left for a manual pick rather than overwriting the wrong document.
+  for (const c of [fnClause, clauseIsStrong ? clause : null, clauseIsStrong ? null : clause]) {
+    const hit = byClauseOf(c).find(d => agrees(d.title));
+    if (hit) return hit.id;
   }
 
-  if (titleNorm) {
-    const exact = ISO_DOCUMENTS.find(d => normalizeForCompare(d.title) === titleNorm);
-    if (exact) return exact.id;
-    const fuzzy = ISO_DOCUMENTS.find(d => {
-      const n = normalizeForCompare(d.title);
-      return n.includes(titleNorm) || titleNorm.includes(n);
-    });
-    if (fuzzy) return fuzzy.id;
+  // No usable clause: an exact title match is still safe.
+  for (const t of [fnTitle, title]) {
+    if (!t) continue;
+    const exact = ISO_DOCUMENTS.filter(d => normalizeForCompare(d.title) === normalizeForCompare(t) || normalizeForCompare(d.title.replace(/[^a-zA-Z0-9 ]/g, '')) === normalizeForCompare(t));
+    if (exact.length === 1) return exact[0].id;
   }
   return null;
 }
-
 async function extractPdfText(file: File | Blob): Promise<string> {
   const arrayBuffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
@@ -114,8 +130,8 @@ async function parsePdfFile(name: string, blob: Blob | File): Promise<ParsedPdf>
   try {
     const text = await extractPdfText(blob);
     const detectedTitle = detectTitleFromText(text);
-    const detectedClause = detectClauseFromText(text);
-    const matchedDocId = matchDoc(detectedTitle, detectedClause, name);
+    const { clause: detectedClause, strong } = detectClauseFromText(text);
+    const matchedDocId = matchDoc(detectedTitle, detectedClause, strong, name, text);
     return { fileName: name, text, detectedTitle, detectedClause, matchedDocId, status: 'pending' };
   } catch (e: any) {
     return { fileName: name, text: '', detectedTitle: null, detectedClause: null, matchedDocId: null, status: 'error', errorMessage: e?.message || 'Parse failed' };
@@ -170,54 +186,69 @@ export default function ComplianceRecoverPdfs() {
     setParsed((prev) => prev.map((p, i) => i === idx ? { ...p, matchedDocId: docId, status: 'pending' } : p));
   };
 
+  const restoredPayload = (p: ParsedPdf) => ({
+    status: 'complete',
+    progress: 100,
+    generatedContent: p.text,
+    messages: [{
+      id: crypto.randomUUID(),
+      role: 'assistant',
+      content: `_(restored from ${p.fileName})_`,
+      timestamp: new Date(),
+    }],
+  } as any);
+
+  // Side effects (updateDocument, toasts) run OUTSIDE the state updater —
+  // updaters must be pure and may run later or twice, which made the counts
+  // wrong and the success toast fire on the error branch.
   const restoreOne = (idx: number) => {
-    setParsed((prev) => prev.map((p, i) => {
-      if (i !== idx) return p;
-      if (!p.matchedDocId || !p.text.trim()) return { ...p, status: 'error', errorMessage: 'Pick a document and ensure text was extracted.' };
-      updateDocument(p.matchedDocId, {
-        status: 'complete',
-        progress: 100,
-        generatedContent: p.text,
-        messages: [{
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          content: `_(restored from ${p.fileName})_`,
-          timestamp: new Date(),
-        }],
-      } as any);
-      snapshotProfileFor(p.matchedDocId);
-      return { ...p, status: 'restored' };
-    }));
+    const p = parsed[idx];
+    if (!p || p.status === 'restored') return;
+    if (!p.matchedDocId || !p.text.trim()) {
+      setParsed((prev) => prev.map((x, i) => i === idx ? { ...x, status: 'error', errorMessage: 'Pick a document and ensure text was extracted.' } : x));
+      toast.error('Nothing restored — pick a document and make sure text was extracted');
+      return;
+    }
+    updateDocument(p.matchedDocId, restoredPayload(p));
+    snapshotProfileFor(p.matchedDocId);
+    setParsed((prev) => prev.map((x, i) => i === idx ? { ...x, status: 'restored', errorMessage: undefined } : x));
     toast.success('Document restored');
   };
 
   const restoreAllMatched = () => {
-    let n = 0;
-    setParsed((prev) => prev.map((p) => {
-      if (p.status === 'restored' || !p.matchedDocId || !p.text.trim()) return p;
-      updateDocument(p.matchedDocId, {
-        status: 'complete',
-        progress: 100,
-        generatedContent: p.text,
-        messages: [{
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          content: `_(restored from ${p.fileName})_`,
-          timestamp: new Date(),
-        }],
-      } as any);
-      snapshotProfileFor(p.matchedDocId);
-      n++;
-      return { ...p, status: 'restored' as const };
-    }));
-    if (n > 0) toast.success(`Restored ${n} document${n === 1 ? '' : 's'}`);
-    else toast.info('Nothing to restore — match each file to a document first');
+    // Only PENDING items: skipped and errored files are left alone.
+    const seenDocs = new Set<string>();
+    const targets: number[] = [];
+    let duplicates = 0;
+    parsed.forEach((p, i) => {
+      if (p.status !== 'pending' || !p.matchedDocId || !p.text.trim()) return;
+      // Two files matched to the same document: restore the first only.
+      if (seenDocs.has(p.matchedDocId)) { duplicates++; return; }
+      seenDocs.add(p.matchedDocId);
+      targets.push(i);
+    });
+    if (targets.length === 0) {
+      toast.info('Nothing to restore — match each file to a document first');
+      return;
+    }
+    for (const i of targets) {
+      const p = parsed[i];
+      updateDocument(p.matchedDocId!, restoredPayload(p));
+      snapshotProfileFor(p.matchedDocId!);
+    }
+    const done = new Set(targets);
+    setParsed((prev) => prev.map((x, i) => done.has(i) ? { ...x, status: 'restored' as const } : x));
+    toast.success(`Restored ${targets.length} document${targets.length === 1 ? '' : 's'}${duplicates ? ` — ${duplicates} file${duplicates === 1 ? '' : 's'} left pending (same document matched twice)` : ''}`);
   };
-
   const skip = (idx: number) => setParsed((prev) => prev.map((p, i) => i === idx ? { ...p, status: 'skipped' } : p));
 
   return (
-    <div className="min-h-full overflow-y-auto">
+    <div
+      className="min-h-full overflow-y-auto"
+      data-local-dropzone
+      onDragOver={(e) => { e.preventDefault(); }}
+      onDrop={(e) => { e.preventDefault(); if (!working) handleFiles(e.dataTransfer.files); }}
+    >
       <header className="border-b border-warning/40 bg-warning/5 px-6 py-4 sticky top-0 z-10 backdrop-blur">
         <div className="mx-auto max-w-4xl flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -257,8 +288,9 @@ export default function ComplianceRecoverPdfs() {
 
         {parsed.length === 0 && !working && (
           <div
-            onDragOver={(e) => { e.preventDefault(); }}
-            onDrop={(e) => { e.preventDefault(); handleFiles(e.dataTransfer.files); }}
+            data-local-dropzone
+            onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); }}
+            onDrop={(e) => { e.preventDefault(); e.stopPropagation(); handleFiles(e.dataTransfer.files); }}
             onClick={() => fileInputRef.current?.click()}
             className="flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-border py-16 text-center cursor-pointer hover:border-primary hover:bg-primary/5 transition-colors"
           >

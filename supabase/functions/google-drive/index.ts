@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { requireStaff } from "../_shared/auth.ts";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -395,8 +396,12 @@ async function uploadFileToDrive(
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: cors });
 
-  const authHeader = req.headers.get("Authorization");
-  if (!authHeader) return json({ error: "Unauthorized" }, 401);
+  // A signed-in portal user (valid JWT) or the service-role key. The gateway
+  // alone is not enough — it also lets the public anon key through.
+  const auth = await requireStaff(req, cors);
+  if (!auth.ok) return auth.response;
+  // requireStaff only returns no userId for a verified service-role caller.
+  const isServiceCaller = !auth.userId;
 
   try {
     const { action, ...payload } = await req.json();
@@ -488,25 +493,51 @@ serve(async (req) => {
       const q = encodeURIComponent(
         `'${folder_id}' in parents and trashed=false and mimeType != 'application/vnd.google-apps.folder'`
       );
-      const listResp = await fetch(
-        `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,mimeType,size,webViewLink,modifiedTime)&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives&pageSize=1000`,
-        { headers: { Authorization: `Bearer ${gtoken}` } },
-      );
-      const listData = await listResp.json();
-      console.log("[sync_from_drive] folder:", folder_id, "status:", listResp.status, "files:", listData.files?.length ?? 0, listData.error ? JSON.stringify(listData.error) : "");
-      const driveFiles: Array<{ id: string; name: string; mimeType: string; size?: string; webViewLink: string; modifiedTime?: string }> =
-        listData.files ?? [];
+      type DriveListed = { id: string; name: string; mimeType: string; size?: string; webViewLink: string; modifiedTime?: string };
+      const driveFiles: DriveListed[] = [];
+      // The listing drives a delete phase below, so it must be complete: page through
+      // it, and treat any error / incompleteSearch / page cap as "incomplete".
+      let listingComplete = true;
+      let listError: unknown = null;
+      let pageToken: string | undefined;
+      for (let page = 0; ; page++) {
+        if (page >= 50) { listingComplete = false; break; }
+        const listResp = await fetch(
+          `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,incompleteSearch,files(id,name,mimeType,size,webViewLink,modifiedTime)&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives&pageSize=1000${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`,
+          { headers: { Authorization: `Bearer ${gtoken}` } },
+        );
+        const listData = await listResp.json().catch(() => ({}));
+        console.log("[sync_from_drive] folder:", folder_id, "page:", page, "status:", listResp.status, "files:", listData.files?.length ?? 0, listData.error ? JSON.stringify(listData.error) : "");
+        if (!listResp.ok || listData.error) { listingComplete = false; listError = listData.error ?? `HTTP ${listResp.status}`; break; }
+        if (listData.incompleteSearch) listingComplete = false;
+        driveFiles.push(...((listData.files ?? []) as DriveListed[]));
+        pageToken = listData.nextPageToken;
+        if (!pageToken) break;
+      }
 
-      if (driveFiles.length === 0) return json({ synced: 0, debug: listData.error ?? null });
+      if (driveFiles.length === 0) return json({ synced: 0, debug: listError });
 
-      const { data: existing } = await sb
-        .from("files")
-        .select("id, drive_file_id, file_size, source, filename, thumbnail_source_mtime")
-        .eq("project_id", project_id)
-        .not("drive_file_id", "is", null);
-
+      // Page through existing rows too (PostgREST caps a select at 1000 rows) —
+      // a short read here would re-insert files that are already linked.
       type ExistingRow = { id: string; drive_file_id: string; file_size: number | null; source: string; filename: string; thumbnail_source_mtime: string | null };
-      const existingArr: ExistingRow[] = (existing ?? []) as ExistingRow[];
+      const existingArr: ExistingRow[] = [];
+      let existingComplete = true;
+      for (let from = 0; ; from += 1000) {
+        const { data: chunk, error: exErr } = await sb
+          .from("files")
+          .select("id, drive_file_id, file_size, source, filename, thumbnail_source_mtime")
+          .eq("project_id", project_id)
+          .not("drive_file_id", "is", null)
+          .order("id", { ascending: true })
+          .range(from, from + 999);
+        if (exErr) {
+          console.error("[sync_from_drive] existing-files read failed:", exErr.message);
+          return json({ error: `Could not read existing files: ${exErr.message}` }, 500);
+        }
+        existingArr.push(...((chunk ?? []) as ExistingRow[]));
+        if (!chunk || chunk.length < 1000) break;
+        if (from >= 49_000) { existingComplete = false; break; }
+      }
       const existingByDriveId = new Map(existingArr.map((f) => [f.drive_file_id, f]));
       const driveIds = new Set(driveFiles.map((f) => f.id));
 
@@ -554,7 +585,11 @@ serve(async (req) => {
       // weren't reattached above → user genuinely removed them. We require
       // a non-null drive_file_id so we never touch rows that haven't synced
       // to Drive yet (those are in-flight, not ghosts).
-      const removedRows = existingArr.filter((f) =>
+      // Only when BOTH listings are known to be complete — otherwise a truncated
+      // Drive listing would look like mass deletion.
+      const canDelete = listingComplete && existingComplete;
+      if (!canDelete) console.warn("[sync_from_drive] listing incomplete — skipping removal phase");
+      const removedRows = !canDelete ? [] : existingArr.filter((f) =>
         f.drive_file_id != null &&
         !driveIds.has(f.drive_file_id) &&
         !reattachedIds.has(f.id),
@@ -622,7 +657,7 @@ serve(async (req) => {
         }
       }
 
-      return json({ synced: newFiles.length, updated: changedFiles.length + renamedFiles.length, removed });
+      return json({ synced: newFiles.length, updated: changedFiles.length + renamedFiles.length, removed, ...(canDelete ? {} : { incomplete: true }) });
     }
 
     // ── delete_folder ─────────────────────────────────────────
@@ -841,14 +876,7 @@ serve(async (req) => {
     // carrying the new name, so a redraw or a renamed STEP never leaves a stale PDF.
     // Service role only; never recreates a removed folder (completed projects).
     if (action === "save_drawing") {
-      // verify_jwt has already checked the signature at the gateway; just read the role claim.
-      const role = (() => {
-        try {
-          const seg = authHeader.replace(/^Bearer\s+/i, "").split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
-          return JSON.parse(atob(seg + "=".repeat((4 - seg.length % 4) % 4))).role;
-        } catch { return null; }
-      })();
-      if (role !== "service_role") return json({ error: "Forbidden" }, 403);
+      if (!isServiceCaller) return json({ error: "Forbidden" }, 403);
       const { project_id, filename, base64, replace_id, replace_name } = payload as {
         project_id: string; filename: string; base64: string; replace_id?: string | null; replace_name?: string | null;
       };

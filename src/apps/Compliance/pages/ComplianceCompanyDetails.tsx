@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef } from 'react';
+import { useState, useMemo, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useISO } from '../contexts/ISOContext';
 import { CompanyOverrides } from '../lib/company-profile';
@@ -35,6 +35,7 @@ export default function ComplianceCompanyDetails() {
     pushProfileToDocuments, documents,
     directorSignature, setDirectorSignature,
     companyLogo, setCompanyLogo,
+    remoteReady,
   } = useISO();
 
   const initialForm = useMemo<FormState>(() => {
@@ -44,12 +45,41 @@ export default function ComplianceCompanyDetails() {
   }, [companyProfile]);
 
   const [form, setForm] = useState<FormState>(initialForm);
+  // Fields the user has edited since the form was last seeded/saved. Only these
+  // are written as overrides, and only these are protected from a re-seed.
+  const [dirty, setDirty] = useState<Set<keyof CompanyOverrides>>(new Set());
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+
+  // The profile arrives in stages (brand lookup, remote overrides, another user's
+  // edit). Re-seed every field the user has NOT touched, so the form never holds
+  // — and Save never persists — the blank/fallback values from first render.
+  useEffect(() => {
+    setForm((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const key of FIELD_KEYS) {
+        if (dirtyRef.current.has(key)) continue;
+        if (next[key] !== initialForm[key]) { next[key] = initialForm[key]; changed = true; }
+      }
+      return changed ? next : prev;
+    });
+  }, [initialForm]);
   const [isPushing, setIsPushing] = useState(false);
   const sigPadRef = useRef<SignatureCanvas>(null);
   const [sigDraft, setSigDraft] = useState<string | null>(null);
   const logoInputRef = useRef<HTMLInputElement>(null);
 
-  const update = (field: keyof CompanyOverrides, value: string) => setForm((p) => ({ ...p, [field]: value }));
+  const update = (field: keyof CompanyOverrides, value: string) => {
+    setForm((p) => ({ ...p, [field]: value }));
+    setDirty((prev) => {
+      const isChanged = value !== initialForm[field];
+      if (isChanged === prev.has(field)) return prev;
+      const next = new Set(prev);
+      if (isChanged) next.add(field); else next.delete(field);
+      return next;
+    });
+  };
 
   const handleSigEnd = () => {
     setSigDraft(sigPadRef.current?.toDataURL('image/png') ?? null);
@@ -109,21 +139,39 @@ export default function ComplianceCompanyDetails() {
     toast.success('Logo reset to brand default');
   };
 
-  const handleSave = () => {
-    const next: CompanyOverrides = {};
-    for (const key of FIELD_KEYS) {
+  // Overrides = existing overrides + only the fields edited here. Displayed
+  // defaults (e.g. the signed-in user's own name as contact) are no longer
+  // frozen into company-wide overrides just because Save was clicked.
+  // Clearing an edited field removes its override (back to the portal default).
+  const buildOverrides = (): CompanyOverrides => {
+    const next: CompanyOverrides = { ...companyOverrides };
+    for (const key of dirty) {
       const value = form[key]?.trim() ?? '';
       if (value) (next as any)[key] = value;
+      else delete (next as any)[key];
     }
-    setCompanyOverrides(next);
+    return next;
+  };
+
+  const handleSave = (): CompanyOverrides | null => {
+    if (!remoteReady) { toast.error('Still loading company details — try again in a moment'); return null; }
+    const next = buildOverrides();
+    if (dirty.size > 0) {
+      setCompanyOverrides(next);
+      setDirty(new Set());
+    }
     toast.success('Company details saved');
+    return next;
   };
 
   const handlePush = () => {
-    handleSave();
+    const saved = handleSave();
+    if (!saved) return;
     setIsPushing(true);
     try {
-      const result = pushProfileToDocuments();
+      // Pass the overrides just saved — context state has not re-rendered yet,
+      // so without this the push compared against the pre-save profile.
+      const result = pushProfileToDocuments(saved);
       if (result.replacements === 0) {
         toast.info(`No stale references found across ${result.docsScanned} document(s)`);
       } else {
@@ -133,7 +181,6 @@ export default function ComplianceCompanyDetails() {
       setIsPushing(false);
     }
   };
-
   const completedDocs = documents.filter((d) => !!d.generatedContent).length;
 
   return (
@@ -152,10 +199,10 @@ export default function ComplianceCompanyDetails() {
             </div>
           </div>
           <div className="flex gap-2">
-            <Button variant="secondary" size="sm" className="gap-1.5" onClick={handleSave}>
+            <Button variant="secondary" size="sm" className="gap-1.5" onClick={() => handleSave()} disabled={!remoteReady}>
               <Save className="h-3.5 w-3.5" /> Save
             </Button>
-            <Button size="sm" className="gap-1.5 glow-gold" onClick={handlePush} disabled={isPushing || completedDocs === 0}>
+            <Button size="sm" className="gap-1.5 glow-gold" onClick={handlePush} disabled={isPushing || completedDocs === 0 || !remoteReady}>
               <Upload className="h-3.5 w-3.5" />
               {isPushing ? 'Pushing…' : `Push to ${completedDocs} doc${completedDocs === 1 ? '' : 's'}`}
             </Button>

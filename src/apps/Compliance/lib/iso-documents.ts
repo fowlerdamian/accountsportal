@@ -24,6 +24,8 @@ export interface ISODocument {
    *  so edits never silently revert to an older copy. */
   updatedAt?: string;   // ISO timestamp of the last local change
   rev?: number;         // monotonic per-doc change counter
+  /** Set when a self-audit passes on the current content; cleared on any content change. Synced. */
+  auditedAt?: string;
   /** Titles of related documents parsed from the generated content. */
   relatedDocuments?: string[];
 }
@@ -40,6 +42,8 @@ export interface ChatMessage {
   role: 'assistant' | 'user';
   content: string;
   timestamp: Date;
+  /** Which interview question a user answer belongs to (-1 = a rejected attempt). */
+  questionIndex?: number;
 }
 
 export interface AuditResult {

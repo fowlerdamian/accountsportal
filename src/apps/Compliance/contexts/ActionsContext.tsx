@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useCallback, useEffect, ReactNode } from 'react';
 import { auditSupabase } from '../client';
+import { toast } from 'sonner';
 import { useAuth } from '@guide/contexts/AuthContext';
 
 export interface Action {
@@ -37,13 +38,15 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
     setLoading(true);
     try {
       const { data, error } = await auditSupabase
-        .from('actions')
+        .from('compliance_actions')
         .select('*')
         .order('created_at', { ascending: false });
       if (error) throw error;
       setActions((data as Action[]) || []);
     } catch (err) {
       console.error('Failed to load actions:', err);
+      // Otherwise a failed load looks exactly like "no action items".
+      toast.error('Could not load action items');
     } finally {
       setLoading(false);
     }
@@ -54,7 +57,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
   }, [refreshActions]);
 
   const createAction = useCallback(async (action: Omit<Action, 'id' | 'status' | 'created_at' | 'closed_at' | 'created_by'>) => {
-    const { error } = await auditSupabase.from('actions').insert({
+    const { error } = await auditSupabase.from('compliance_actions').insert({
       ...action,
       created_by: user?.id ?? 'unknown',
     });
@@ -64,7 +67,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
 
   const closeAction = useCallback(async (id: string) => {
     const { error } = await auditSupabase
-      .from('actions')
+      .from('compliance_actions')
       .update({ status: 'closed', closed_at: new Date().toISOString() })
       .eq('id', id);
     if (error) throw error;
@@ -73,7 +76,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
 
   const reopenAction = useCallback(async (id: string) => {
     const { error } = await auditSupabase
-      .from('actions')
+      .from('compliance_actions')
       .update({ status: 'open', closed_at: null })
       .eq('id', id);
     if (error) throw error;
@@ -82,7 +85,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
 
   const deleteAction = useCallback(async (id: string) => {
     const { error } = await auditSupabase
-      .from('actions')
+      .from('compliance_actions')
       .delete()
       .eq('id', id);
     if (error) throw error;

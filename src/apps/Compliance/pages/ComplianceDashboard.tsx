@@ -248,7 +248,7 @@ export default function ComplianceDashboard() {
                               variant="ghost"
                               size="sm"
                               className="gap-1 h-7 text-xs"
-                              onClick={async () => { await closeAction(action.id); toast.success('Action item closed'); }}
+                              onClick={async () => { try { await closeAction(action.id); toast.success('Action item closed'); } catch (e: any) { toast.error(e?.message || 'Could not close the action item'); } }}
                             >
                               <X className="h-3 w-3" /> Close
                             </Button>
@@ -259,7 +259,7 @@ export default function ComplianceDashboard() {
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7 text-destructive hover:text-destructive hover:bg-destructive/10"
-                            onClick={async () => { await deleteAction(action.id); toast.success('Action item deleted'); }}
+                            onClick={async () => { if (!window.confirm('Delete this action item?')) return; try { await deleteAction(action.id); toast.success('Action item deleted'); } catch (e: any) { toast.error(e?.message || 'Could not delete the action item'); } }}
                           >
                             <X className="h-3.5 w-3.5" />
                           </Button>

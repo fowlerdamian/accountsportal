@@ -45,7 +45,18 @@ export async function isStaffUser(userId: string | undefined): Promise<boolean> 
   } catch { return false; }
 }
 
-export const forbidden = (corsHeaders: Record<string, string>) =>
+/**
+ * Lower-cased email domain of an authenticated user caller ("" when the caller
+ * is service-role / has no email). Functions that scope data by company domain
+ * must use this rather than a domain supplied in the request body.
+ */
+export function callerDomain(auth: { email?: string }): string {
+  const email = auth.email ?? "";
+  const at = email.lastIndexOf("@");
+  return at >= 0 ? email.slice(at + 1).trim().toLowerCase() : "";
+}
+
+export const forbidden =(corsHeaders: Record<string, string>) =>
   new Response(JSON.stringify({ error: "Forbidden — staff only" }), {
     status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
   });

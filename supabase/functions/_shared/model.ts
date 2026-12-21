@@ -35,7 +35,9 @@ export async function resolveModel(apiKey: string, tier: ModelTier = "sonnet"): 
       const { data } = await r.json();
 
       // Pinned model still in the catalogue → use it.
-      if (Array.isArray(data) && data.some((m: { id: string }) => m.id === pinned)) {
+      // (An alias pin such as "claude-haiku-4-5" also counts as live when the
+      // catalogue lists only its dated id, e.g. "claude-haiku-4-5-20251001".)
+      if (Array.isArray(data) && data.some((m: { id: string }) => m.id === pinned || m.id.startsWith(`${pinned}-`))) {
         cache[tier] = { id: pinned, at: Date.now() };
         return pinned;
       }

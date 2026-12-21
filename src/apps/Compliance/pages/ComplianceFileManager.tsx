@@ -10,7 +10,8 @@ import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { useState, useEffect } from 'react';
 import JSZip from 'jszip';
-import { loadHeaderConfig, generatePdf, savePdf } from '../lib/pdf-export';
+import { loadHeaderConfig, generatePdf, savePdf, safeClauseForFilename } from '../lib/pdf-export';
+import { EVIDENCE_BUCKET } from '../lib/evidence';
 import { auditSupabase } from '../client';
 import DriveSyncPanel from '../components/DriveSyncPanel';
 
@@ -46,12 +47,24 @@ export default function ComplianceFileManager() {
 
   useEffect(() => {
     auditSupabase
-      .from('supporting_docs')
+      .from('compliance_supporting_docs')
       .select('id, title, clause, file_name, file_path, file_size, status, uploaded_at')
       .eq('status', 'uploaded')
       .order('clause')
-      .then(({ data }) => { setSupportingDocs(data || []); setLoadingSupportingDocs(false); });
+      .then(({ data, error }) => {
+        if (error) { console.error('[Compliance] failed to load supporting docs', error.message); toast.error('Could not load supporting documents'); }
+        setSupportingDocs(data || []);
+        setLoadingSupportingDocs(false);
+      });
   }, []);
+
+  // Blob URLs opened in a new tab must outlive this handler, but not forever.
+  const openBlob = (blob: Blob) => {
+    const url = URL.createObjectURL(blob);
+    const w = window.open(url, '_blank');
+    setTimeout(() => URL.revokeObjectURL(url), 5 * 60_000);
+    return w;
+  };
 
   const completedDocs = documents
     .filter((d) => d.status === 'complete' && d.generatedContent)
@@ -69,7 +82,7 @@ export default function ComplianceFileManager() {
     setLoadingId(doc.id);
     try {
       const pdf = await makePdf(doc);
-      window.open(URL.createObjectURL(pdf.output('blob')), '_blank');
+      openBlob(pdf.output('blob'));
     } catch { toast.error('Failed to generate preview'); }
     finally { setLoadingId(null); }
   };
@@ -78,8 +91,7 @@ export default function ComplianceFileManager() {
     setLoadingId(doc.id);
     try {
       const pdf = await makePdf(doc);
-      const url = URL.createObjectURL(pdf.output('blob'));
-      const w = window.open(url, '_blank');
+      const w = openBlob(pdf.output('blob'));
       if (w) w.addEventListener('load', () => w.print());
     } catch { toast.error('Failed to print'); }
     finally { setLoadingId(null); }
@@ -96,7 +108,7 @@ export default function ComplianceFileManager() {
     if (!doc.file_path) return;
     setLoadingId(doc.id);
     try {
-      const { data, error } = await auditSupabase.storage.from('evidence').download(doc.file_path);
+      const { data, error } = await auditSupabase.storage.from('compliance-evidence').download(doc.file_path);
       if (error) throw error;
       const link = document.createElement('a');
       link.href = URL.createObjectURL(data);
@@ -110,13 +122,17 @@ export default function ComplianceFileManager() {
   const handleDeleteSupportingDoc = async (doc: SupportingDocRow) => {
     setDeletingId(doc.id);
     try {
+      // Both calls return { error } rather than throwing. Unchecked, this used to
+      // report "File deleted" and clear the row while the file stayed in storage.
       if (doc.file_path) {
-        await auditSupabase.storage.from('evidence').remove([doc.file_path]);
+        const { error: rmError } = await auditSupabase.storage.from(EVIDENCE_BUCKET).remove([doc.file_path]);
+        if (rmError) throw rmError;
       }
-      await auditSupabase.from('supporting_docs').update({
+      const { error: rowError } = await auditSupabase.from('compliance_supporting_docs').update({
         file_name: null, file_path: null, file_size: null, status: 'required',
         uploaded_by: null, uploaded_at: null,
       }).eq('id', doc.id);
+      if (rowError) throw rowError;
       setSupportingDocs((prev) => prev.filter((d) => d.id !== doc.id));
       toast.success('File deleted');
     } catch { toast.error('Failed to delete file'); }
@@ -135,7 +151,7 @@ export default function ComplianceFileManager() {
     try {
       // Signed URL — works whether or not the evidence bucket is public, and
       // doesn't require compliance evidence to be world-readable.
-      const { data, error } = await auditSupabase.storage.from('evidence').createSignedUrl(doc.file_path, 3600);
+      const { data, error } = await auditSupabase.storage.from('compliance-evidence').createSignedUrl(doc.file_path, 3600);
       if (error || !data?.signedUrl) throw error ?? new Error('No URL');
       window.open(data.signedUrl, '_blank');
     } catch { toast.error('Failed to preview file'); }
@@ -150,20 +166,40 @@ export default function ComplianceFileManager() {
       const proceduresFolder = zip.folder('Procedures');
       const evidenceFolder = zip.folder('Supporting Evidence');
 
+      // Entry names must be unique and slash-free ("4.1 / 4.2" used to create a folder).
+      const used = new Set<string>();
+      const uniqueName = (name: string) => {
+        let candidate = name;
+        const dot = name.lastIndexOf('.');
+        for (let i = 2; used.has(candidate.toLowerCase()); i++) {
+          candidate = dot > 0 ? `${name.slice(0, dot)} (${i})${name.slice(dot)}` : `${name} (${i})`;
+        }
+        used.add(candidate.toLowerCase());
+        return candidate;
+      };
+      let added = 0;
+      let failed = 0;
+
       for (const doc of completedDocs) {
         const pdf = await generatePdf({ title: doc.title, clause: doc.clause, generatedContent: doc.generatedContent! }, companyProfile, hc);
         const safeName = doc.title.replace(/[^a-zA-Z0-9 ]/g, '').replace(/\s+/g, '_');
-        proceduresFolder?.file(`${safeName}_Clause_${doc.clause}.pdf`, pdf.output('blob'));
+        proceduresFolder?.file(uniqueName(`${safeName}_Clause_${safeClauseForFilename(doc.clause)}.pdf`), pdf.output('blob'));
+        added++;
       }
 
       for (const sd of supportingDocs) {
         if (!sd.file_path) continue;
         try {
-          const { data, error } = await auditSupabase.storage.from('evidence').download(sd.file_path);
-          if (!error && data) evidenceFolder?.file(`Clause_${sd.clause.replace(/[^a-zA-Z0-9.]/g, '_')}_${sd.file_name || 'file'}`, data);
-        } catch { /* skip */ }
+          const { data, error } = await auditSupabase.storage.from(EVIDENCE_BUCKET).download(sd.file_path);
+          if (error || !data) throw error ?? new Error('empty download');
+          const fileName = (sd.file_name || 'file').replace(/[\\/:*?"<>|]/g, '_');
+          evidenceFolder?.file(uniqueName(`Clause_${safeClauseForFilename(sd.clause || '')}_${fileName}`), data);
+          added++;
+        } catch (e: any) {
+          console.warn('[Compliance] export skipped', sd.file_name, e?.message);
+          failed++;
+        }
       }
-
       const zipBlob = await zip.generateAsync({ type: 'blob' });
       const businessName = (companyProfile?.companyName || 'Company').replace(/[^a-zA-Z0-9 ]/g, '').replace(/\s+/g, '_');
       const link = document.createElement('a');
@@ -171,7 +207,8 @@ export default function ComplianceFileManager() {
       link.download = `${businessName}_QMS_Procedures.zip`;
       link.click();
       URL.revokeObjectURL(link.href);
-      toast.success(`Exported ${completedDocs.length + supportingDocs.length} file(s) as ZIP`);
+      if (failed > 0) toast.warning(`Exported ${added} file(s) — ${failed} evidence file(s) could not be downloaded`);
+      else toast.success(`Exported ${added} file(s) as ZIP`);
     } catch { toast.error('Failed to export ZIP'); }
     finally { setIsExporting(false); }
   };
