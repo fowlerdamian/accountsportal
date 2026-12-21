@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ClipboardList, Plus, Search } from 'lucide-react';
+import { Plus, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { useAuth as usePortalAuth } from '@portal/context/AuthContext';
-import { AREAS, hasAcked, reviewOverdue, useAcks, useProcedures, useQualityLog, versionLabel, type Procedure } from '../lib/procedures';
+import { AREAS, hasAcked, reviewOverdue, useAcks, useProcedures, versionLabel, type Procedure } from '../lib/procedures';
+
+import ComplianceNav from '../components/ComplianceNav';
 
 type Attention = 'unread' | 'draft' | 'review';
 
@@ -24,8 +26,6 @@ export default function ProceduresHome() {
   const { user } = usePortalAuth();
   const email = (user?.email ?? '').toLowerCase();
   const { data: acks } = useAcks();
-  const { data: log } = useQualityLog();
-  const openLog = (log ?? []).filter((e) => e.status !== 'closed').length;
 
   // What needs someone's attention: approved versions I have not read, drafts
   // waiting for approval, and approved procedures past their review date.
@@ -47,6 +47,7 @@ export default function ProceduresHome() {
   return (
     <div className="h-full overflow-y-auto">
       <main className="mx-auto max-w-5xl px-6 py-8">
+        <ComplianceNav />
         <div className="mb-6 flex flex-wrap items-center gap-3">
           <div className="min-w-0 flex-1">
             <h1 className="text-xl font-bold text-foreground">Procedures</h1>
@@ -56,9 +57,6 @@ export default function ProceduresHome() {
               </p>
             )}
           </div>
-          <Button variant="outline" onClick={() => navigate('/compliance/log')}>
-            <ClipboardList className="mr-1.5 h-4 w-4" /> Quality log{openLog > 0 ? ` · ${openLog} open` : ''}
-          </Button>
           <Button onClick={() => navigate('/compliance/new')}>
             <Plus className="mr-1.5 h-4 w-4" /> New procedure
           </Button>

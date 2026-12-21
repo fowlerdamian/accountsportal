@@ -254,7 +254,7 @@ export default function ProcedureView() {
                       const id = String(node?.position?.start.offset ?? '');
                       return ordered ? <Step id={id}>{children}</Step> : <li>{children}</li>;
                     },
-                    a: ({ href, children }) => <a href={href} className="text-primary underline" target={href?.startsWith('http') ? '_blank' : undefined} rel="noreferrer">{children}</a>,
+                    a: ({ href, children }) => href?.startsWith('/') ? <Link to={href} className="text-primary underline">{children}</Link> : <a href={href} className="text-primary underline" target={href?.startsWith('http') ? '_blank' : undefined} rel="noreferrer">{children}</a>,
                     table: ({ children }) => <div className="my-3 overflow-x-auto"><table className="w-full border-collapse text-left text-sm">{children}</table></div>,
                     th: ({ children }) => <th className="border border-border bg-card px-3 py-1.5 font-semibold">{children}</th>,
                     td: ({ children }) => <td className="border border-border px-3 py-1.5 align-top">{children}</td>,

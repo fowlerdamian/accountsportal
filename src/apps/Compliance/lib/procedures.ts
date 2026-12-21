@@ -264,6 +264,7 @@ export const LOG_TYPES = {
   improvement: { label: 'Improvement', prefix: 'IMP' },
   audit_finding: { label: 'Audit finding', prefix: 'AUD' },
   risk: { label: 'Risk', prefix: 'RSK' },
+  review_action: { label: 'Review action', prefix: 'ACT' },
 } as const;
 export type LogType = keyof typeof LOG_TYPES;
 

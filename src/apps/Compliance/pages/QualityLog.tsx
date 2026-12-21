@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Plus } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -8,6 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import ComplianceNav from '../components/ComplianceNav';
 import { useAuth as usePortalAuth } from '@portal/context/AuthContext';
 import {
   LOG_TYPES, formatDate, logRef, useProcedures, useQualityLog, useSaveLogEntry,
@@ -23,7 +24,6 @@ const selectClass = 'h-10 w-full rounded-md border border-input bg-background px
 const today = () => new Date().toISOString().slice(0, 10);
 
 export default function QualityLog() {
-  const navigate = useNavigate();
   const { user } = usePortalAuth();
   const { data: entries, isLoading, error } = useQualityLog();
   const { data: procedures } = useProcedures();
@@ -66,10 +66,8 @@ export default function QualityLog() {
   return (
     <div className="h-full overflow-y-auto">
       <main className="mx-auto max-w-5xl px-6 py-8">
+        <ComplianceNav />
         <div className="mb-6 flex flex-wrap items-center gap-2">
-          <Button variant="ghost" size="sm" onClick={() => navigate('/compliance')}>
-            <ArrowLeft className="mr-1.5 h-4 w-4" /> Procedures
-          </Button>
           <div className="min-w-0 flex-1">
             <h1 className="text-xl font-bold text-foreground">Quality log</h1>
             {entries && <p className="text-sm text-muted-foreground">{openCount} open</p>}
