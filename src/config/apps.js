@@ -83,7 +83,7 @@ export const APPS = [
     external:    false,
   },
   {
-    name:        'Compliance',
+    name:        'Procedures',
     route:       '/compliance',
     shortcut:    'c',
     icon:        'ShieldCheck',

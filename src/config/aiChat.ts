@@ -44,8 +44,8 @@ export const APP_CHAT_CONTEXTS: ChatContextEntry[] = [
     suggestions: ['What are my open tasks?', "What's blocked right now?", 'Create a task from this screen'],
   },
   {
-    prefix: '/compliance', context: 'compliance', label: 'Compliance',
-    suggestions: ['Which documents need updating?', "What's our ISO audit status?", 'Show incomplete sections'],
+    prefix: '/compliance', context: 'compliance', label: 'Procedures',
+    suggestions: ['Which procedures are awaiting approval?', "What's open in the quality log?", 'How do we handle a nonconforming part?'],
   },
   {
     prefix: '/accounts', context: 'accounts', label: 'Finance',
