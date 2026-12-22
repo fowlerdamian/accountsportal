@@ -11,13 +11,13 @@ export default function ComplianceNav() {
     : !registerKey && !pathname.startsWith('/compliance/log');
 
   return (
-    <nav className="mb-6 flex gap-1 overflow-x-auto border-b border-border" aria-label="Procedures app">
+    <nav className="mb-6 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-border" aria-label="Procedures app">
       {NAV.map((item) => (
         <Link
           key={item.to}
           to={item.to}
           aria-current={isActive(item) ? 'page' : undefined}
-          className={`-mb-px whitespace-nowrap border-b-2 px-3 py-2 text-sm font-medium transition-colors ${
+          className={`whitespace-nowrap border-b-2 px-3 py-2 text-sm font-medium transition-colors ${
             isActive(item) ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'
           }`}
         >

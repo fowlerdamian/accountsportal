@@ -8,6 +8,7 @@ import { useAuth as usePortalAuth } from '@portal/context/AuthContext';
 import { AREAS, hasAcked, reviewOverdue, useAcks, useProcedures, versionLabel, type Procedure } from '../lib/procedures';
 
 import ComplianceNav from '../components/ComplianceNav';
+import HealthMeter from '../components/HealthMeter';
 
 type Attention = 'unread' | 'draft' | 'review';
 
@@ -48,6 +49,7 @@ export default function ProceduresHome() {
     <div className="h-full overflow-y-auto">
       <main className="mx-auto max-w-5xl px-6 py-8">
         <ComplianceNav />
+        <HealthMeter />
         <div className="mb-6 flex flex-wrap items-center gap-3">
           <div className="min-w-0 flex-1">
             <h1 className="text-xl font-bold text-foreground">Procedures</h1>
